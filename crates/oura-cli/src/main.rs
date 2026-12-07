@@ -8,6 +8,8 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 
 use oura_link::ble::{self, BleTransport};
+use oura_link::sim::{SimConfig, SimRing};
+use oura_link::transport::Transport;
 use oura_link::OuraClient;
 use oura_store::storage::Store;
 
@@ -34,6 +36,23 @@ struct Cli {
     /// 16-byte app-auth key as hex (file contents). Required for auth-gated ops.
     #[arg(long, global = true)]
     key_file: Option<PathBuf>,
+
+    /// Talk to a simulated ring instead of Bluetooth (no hardware needed). Its
+    /// state persists in `--sim-state`; delete that file to reset the ring.
+    #[arg(long, global = true)]
+    sim: bool,
+
+    /// State file for the simulated ring.
+    #[arg(long, global = true, default_value = "oura-sim.state")]
+    sim_state: PathBuf,
+
+    /// Days of history a newly created simulated ring holds.
+    #[arg(long, global = true, default_value_t = 3)]
+    sim_days: u32,
+
+    /// Simulated wearer's UTC offset in whole hours (nights run 23:00–07:00 local).
+    #[arg(long, global = true, default_value_t = 0, allow_hyphen_values = true)]
+    sim_utc_offset: i32,
 
     #[command(subcommand)]
     command: Command,
@@ -219,7 +238,52 @@ fn open_store_or_warn(db: &Path) -> Option<Store> {
     }
 }
 
-async fn connect(cli: &Cli) -> Result<OuraClient<BleTransport>> {
+/// The ring link: real Bluetooth, or the simulated ring behind `--sim`.
+enum Link {
+    Ble(BleTransport),
+    Sim(SimRing),
+}
+
+impl Link {
+    async fn disconnect(&self) -> oura_link::Result<()> {
+        match self {
+            Link::Ble(t) => t.disconnect().await,
+            Link::Sim(t) => t.disconnect().await,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for Link {
+    async fn write(&self, data: &[u8]) -> oura_link::Result<()> {
+        match self {
+            Link::Ble(t) => t.write(data).await,
+            Link::Sim(t) => t.write(data).await,
+        }
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
+        match self {
+            Link::Ble(t) => t.subscribe(),
+            Link::Sim(t) => t.subscribe(),
+        }
+    }
+}
+
+fn sim_config(cli: &Cli) -> SimConfig {
+    SimConfig {
+        state_path: cli.sim_state.clone(),
+        days: cli.sim_days,
+        utc_offset_hours: cli.sim_utc_offset,
+    }
+}
+
+async fn connect(cli: &Cli) -> Result<OuraClient<Link>> {
+    if cli.sim {
+        let ring = SimRing::open(sim_config(cli)).context("opening simulated ring")?;
+        // The sim answers instantly; a short quiet window keeps commands snappy.
+        return Ok(OuraClient::new(Link::Sim(ring)).with_quiet(Duration::from_millis(150)));
+    }
     let transport = BleTransport::connect(
         &cli.name,
         cli.address.as_deref(),
@@ -227,11 +291,11 @@ async fn connect(cli: &Cli) -> Result<OuraClient<BleTransport>> {
     )
     .await
     .context("connecting to ring")?;
-    Ok(OuraClient::new(transport))
+    Ok(OuraClient::new(Link::Ble(transport)))
 }
 
 /// Authenticate if a key was supplied; returns whether auth was performed.
-async fn maybe_auth(client: &OuraClient<BleTransport>, key: &Option<[u8; 16]>) -> Result<bool> {
+async fn maybe_auth(client: &OuraClient<Link>, key: &Option<[u8; 16]>) -> Result<bool> {
     if let Some(key) = key {
         client.authenticate(key).await.context("authenticating")?;
         Ok(true)
@@ -464,6 +528,20 @@ async fn cmd_features(
 }
 
 async fn cmd_scan(cli: &Cli) -> Result<()> {
+    if cli.sim {
+        let ring = SimRing::open(sim_config(cli)).context("opening simulated ring")?;
+        println!(
+            "  sim  Oura Ring Gen3 (simulated, serial {}, {})  ({})",
+            oura_link::sim::SIM_SERIAL,
+            if ring.is_paired() {
+                "paired"
+            } else {
+                "factory-reset"
+            },
+            cli.sim_state.display()
+        );
+        return Ok(());
+    }
     let found = ble::scan(&cli.name, Duration::from_secs(cli.scan_timeout)).await?;
     if found.is_empty() {
         println!("No Oura rings found.");
@@ -864,7 +942,7 @@ async fn cmd_rdata(cli: &Cli, key: &Option<[u8; 16]>, action: &str) -> Result<()
 /// stop and drain pages to measure the real byte rate and page size. **ALWAYS**
 /// tears down (stop + clear) even on error. Ring should be on the charger and
 /// still — sampling rate is fixed at 50 Hz regardless of motion.
-async fn rdata_probe(client: &OuraClient<BleTransport>, secs: u64) -> Result<()> {
+async fn rdata_probe(client: &OuraClient<Link>, secs: u64) -> Result<()> {
     use oura_protocol::protocol::rdata::DataType;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -988,7 +1066,7 @@ fn rdata_status_name(s: u8) -> &'static str {
 
 /// Test 1: run the app's strict start recipe — Clear (require SUCCESS) -> state ->
 /// CONFIGURE with startTime=0 — and report each status. Tears down afterward.
-async fn rdata_recipe(client: &OuraClient<BleTransport>) -> Result<()> {
+async fn rdata_recipe(client: &OuraClient<Link>) -> Result<()> {
     use oura_protocol::protocol::rdata::DataType;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1031,7 +1109,7 @@ async fn rdata_recipe(client: &OuraClient<BleTransport>) -> Result<()> {
 /// try enabling it (subscription + feature-mode) on the correct id 0x12, then
 /// Clear -> Configure in the SAME session. If Configure is accepted, do a short
 /// capture and drain. Always tears down (stop/clear/unsubscribe).
-async fn rdata_unlock(client: &OuraClient<BleTransport>) -> Result<()> {
+async fn rdata_unlock(client: &OuraClient<Link>) -> Result<()> {
     use oura_protocol::protocol::rdata::DataType;
     use oura_protocol::protocol::{capability, feature_mode, subscription_mode};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1113,7 +1191,7 @@ async fn rdata_unlock(client: &OuraClient<BleTransport>) -> Result<()> {
 /// Try several RData `configure` argument variants and report which (if any)
 /// moves the ring out of the idle state (status 3). Each attempt is immediately
 /// torn down. Pure diagnostic for the Phase-2 spike — no long recording.
-async fn rdata_sweep(client: &OuraClient<BleTransport>) -> Result<()> {
+async fn rdata_sweep(client: &OuraClient<Link>) -> Result<()> {
     use oura_protocol::protocol::rdata::DataType;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

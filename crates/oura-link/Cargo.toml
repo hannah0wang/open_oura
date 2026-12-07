@@ -22,3 +22,5 @@ btleplug = { version = "0.11", optional = true }
 [features]
 default = ["ble"]
 ble = ["dep:btleplug"]
+# A simulated ring (`sim::SimRing`) for exercising the stack without hardware.
+sim = []

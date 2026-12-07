@@ -45,6 +45,9 @@ but failed at Android BLE bonding, before it could create or store a Realm key.
 ## Commands
 
 ```bash
+# No ring yet? Add --sim to any command to use a simulated ring
+# (see docs/simulated-ring.md).
+
 # Discover nearby rings
 oura scan
 

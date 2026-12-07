@@ -12,7 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 oura-protocol = { path = "../oura-protocol" }
-oura-link = { path = "../oura-link" }
+oura-link = { path = "../oura-link", features = ["sim"] }
+async-trait = "0.1"
 oura-store = { path = "../oura-store" }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
