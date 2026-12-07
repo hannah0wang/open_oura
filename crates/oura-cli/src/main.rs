@@ -37,8 +37,19 @@ struct Cli {
     db: PathBuf,
 
     /// 16-byte app-auth key as hex (file contents). Required for auth-gated ops.
-    #[arg(long, global = true, env = "OURA_KEY_FILE")]
+    #[arg(long, global = true, env = "OURA_KEY_FILE", conflicts_with_all = ["keychain", "key_stdin"])]
     key_file: Option<PathBuf>,
+
+    /// Read the auth key from the macOS Keychain (generic password, service
+    /// `open_oura`, this account name) instead of a file. `pair` stores the key
+    /// there, so it never touches disk.
+    #[arg(long, global = true, value_name = "ACCOUNT", conflicts_with = "key_stdin")]
+    keychain: Option<String>,
+
+    /// Read the auth key as hex from standard input (for wrappers that fetch it
+    /// from a secret store).
+    #[arg(long, global = true)]
+    key_stdin: bool,
 
     /// Talk to a simulated ring instead of Bluetooth (no hardware needed). Its
     /// state persists in `--sim-state`; delete that file to reset the ring.
@@ -66,8 +77,8 @@ enum Command {
     /// List nearby Oura rings.
     Scan,
     /// Pair with a factory-reset ring: install a fresh 16-byte auth key and save
-    /// it to `--key-file` (or `oura-<serial>.key`). If the key file already
-    /// exists, that key is re-installed instead of generating a new one.
+    /// it to `--keychain`, or else `--key-file` (or `oura-<serial>.key`). If the key already
+    /// exists there (or comes from `--key-stdin`), it is re-installed instead.
     Pair,
     /// Connect and print device info (firmware, serial, battery, capabilities).
     Info,
@@ -176,19 +187,73 @@ fn feature_state_name(state: u8) -> &'static str {
     }
 }
 
-fn load_key(path: &Option<PathBuf>) -> Result<Option<[u8; 16]>> {
-    let Some(path) = path else { return Ok(None) };
-    // A missing file is not an error: `pair` writes it, others treat it as "no key".
+/// Keychain service name under which auth keys are stored.
+const KEYCHAIN_SERVICE: &str = "open_oura";
+
+fn parse_key_hex(text: &str, what: &str) -> Result<[u8; 16]> {
+    let bytes = hex::decode(text.trim()).with_context(|| format!("{what} is not valid hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("auth key must be exactly 16 bytes"))
+}
+
+/// Load the auth key from whichever source the flags name. A missing file or
+/// Keychain item is not an error: `pair` creates it, others treat it as "no key".
+fn load_key(cli: &Cli) -> Result<Option<[u8; 16]>> {
+    if cli.key_stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .context("reading auth key from stdin")?;
+        return parse_key_hex(&text, "key on stdin").map(Some);
+    }
+    if let Some(account) = &cli.keychain {
+        return keychain::load(account)?
+            .map(|text| parse_key_hex(&text, "Keychain item"))
+            .transpose();
+    }
+    let Some(path) = &cli.key_file else { return Ok(None) };
     if !path.exists() {
         return Ok(None);
     }
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading key file {}", path.display()))?;
-    let bytes = hex::decode(text.trim()).context("key file is not valid hex")?;
-    let key: [u8; 16] = bytes
-        .try_into()
-        .map_err(|_| anyhow!("auth key must be exactly 16 bytes"))?;
-    Ok(Some(key))
+    parse_key_hex(&text, "key file").map(Some)
+}
+
+#[cfg(target_os = "macos")]
+mod keychain {
+    use super::KEYCHAIN_SERVICE;
+    use anyhow::{anyhow, Result};
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+
+    /// errSecItemNotFound
+    const NOT_FOUND: i32 = -25300;
+
+    pub fn load(account: &str) -> Result<Option<String>> {
+        match get_generic_password(KEYCHAIN_SERVICE, account) {
+            Ok(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(anyhow!("reading Keychain item {KEYCHAIN_SERVICE}/{account}: {e}")),
+        }
+    }
+
+    pub fn store(account: &str, hex_key: &str) -> Result<()> {
+        set_generic_password(KEYCHAIN_SERVICE, account, hex_key.as_bytes())
+            .map_err(|e| anyhow!("writing Keychain item {KEYCHAIN_SERVICE}/{account}: {e}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod keychain {
+    use anyhow::{anyhow, Result};
+
+    pub fn load(_account: &str) -> Result<Option<String>> {
+        Err(anyhow!("--keychain is only supported on macOS; use --key-stdin or --key-file"))
+    }
+
+    pub fn store(_account: &str, _hex_key: &str) -> Result<()> {
+        Err(anyhow!("--keychain is only supported on macOS; use --key-stdin or --key-file"))
+    }
 }
 
 /// Generate a random 16-byte auth key from the OS CSPRNG.
@@ -327,8 +392,10 @@ async fn main() -> Result<()> {
     if cli.key_file.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
         cli.key_file = None;
     }
+    // Auto-discover an adjacent key file only when no key source was chosen:
+    // with --keychain or --key-stdin, a stray oura.key must never be used instead.
     let mut auto_discovered_key = false;
-    if cli.key_file.is_none() {
+    if cli.key_file.is_none() && cli.keychain.is_none() && !cli.key_stdin {
         let candidate = cli.db.with_file_name("oura.key");
         if candidate.is_file() {
             tracing::info!(path = %candidate.display(), "using adjacent key file");
@@ -336,7 +403,7 @@ async fn main() -> Result<()> {
             auto_discovered_key = true;
         }
     }
-    let key = match load_key(&cli.key_file) {
+    let key = match load_key(&cli) {
         Ok(k) => k,
         Err(e) if auto_discovered_key => {
             tracing::warn!(error = %e, "ignoring unreadable adjacent oura.key");
@@ -347,7 +414,7 @@ async fn main() -> Result<()> {
 
     match &cli.command {
         Command::Scan => cmd_scan(&cli).await,
-        Command::Pair => cmd_pair(&cli).await,
+        Command::Pair => cmd_pair(&cli, key).await,
         Command::Info => cmd_info(&cli, &key).await,
         Command::FactoryReset { yes } => cmd_factory_reset(&cli, &key, *yes).await,
         Command::Sync { no_sync_time, .. } => cmd_sync(&cli, &key, !*no_sync_time).await,
@@ -393,7 +460,7 @@ async fn cmd_subscribe(cli: &Cli, key: &Option<[u8; 16]>, feature: &str, mode: &
     };
     let client = connect(cli).await?;
     if !maybe_auth(&client, key).await? {
-        return Err(anyhow!("subscription requires --key-file (authentication)"));
+        return Err(anyhow!("subscription requires an auth key: --key-file, --keychain or --key-stdin (authentication)"));
     }
     let result = client
         .set_feature_subscription(cap, m)
@@ -451,7 +518,7 @@ async fn cmd_feature_mode(
     let client = connect(cli).await?;
     if !maybe_auth(&client, key).await? {
         return Err(anyhow!(
-            "set-feature-mode requires --key-file (authentication)"
+            "set-feature-mode requires an auth key: --key-file, --keychain or --key-stdin (authentication)"
         ));
     }
     match client.set_feature_mode(id, m).await {
@@ -469,7 +536,7 @@ async fn cmd_feature_status(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
     let client = connect(cli).await?;
     if !maybe_auth(&client, key).await? {
         return Err(anyhow!(
-            "feature-status requires --key-file (authentication)"
+            "feature-status requires an auth key: --key-file, --keychain or --key-stdin (authentication)"
         ));
     }
     let mode_name = |m: u8| match m {
@@ -580,23 +647,35 @@ async fn cmd_scan(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_pair(cli: &Cli) -> Result<()> {
+async fn cmd_pair(cli: &Cli, existing: Option<[u8; 16]>) -> Result<()> {
     let client = connect(cli).await?;
     let serial = client.serial().await.unwrap_or_else(|_| "unknown".into());
 
-    // Reuse an existing key file if present; otherwise mint a fresh key.
-    let (key, reused) = match &cli.key_file {
-        Some(p) if p.exists() => (load_key(&cli.key_file)?.expect("key file exists"), true),
-        _ => (generate_key()?, false),
+    // Reuse an existing key if the chosen source has one; otherwise mint a fresh key.
+    let (key, reused) = match existing {
+        Some(k) => (k, true),
+        None => (generate_key()?, false),
     };
-    let out = cli
-        .key_file
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("oura-{serial}.key")));
 
     // Persist the key before installing it, so a crash mid-pair never loses the
-    // only copy of a key that may already be live on the ring.
-    save_key(&out, &key)?;
+    // only copy of a key that may already be live on the ring. A key given on
+    // stdin is the caller's to keep.
+    let (saved_to, usage) = if cli.key_stdin {
+        ("<stdin, not saved>".to_string(), "--key-stdin".to_string())
+    } else if let Some(account) = &cli.keychain {
+        keychain::store(account, &hex::encode(key))?;
+        (
+            format!("Keychain {KEYCHAIN_SERVICE}/{account}"),
+            format!("--keychain {account}"),
+        )
+    } else {
+        let out = cli
+            .key_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(format!("oura-{serial}.key")));
+        save_key(&out, &key)?;
+        (out.display().to_string(), format!("--key-file {}", out.display()))
+    };
 
     client
         .set_auth_key(&key)
@@ -605,7 +684,7 @@ async fn cmd_pair(cli: &Cli) -> Result<()> {
     println!(
         "Installed {} auth key on {serial}; saved to {}",
         if reused { "existing" } else { "new" },
-        out.display()
+        saved_to
     );
 
     let result = client.authenticate(&key).await.context("verifying auth")?;
@@ -616,8 +695,7 @@ async fn cmd_pair(cli: &Cli) -> Result<()> {
     }
 
     println!(
-        "\nPaired. Use it with:  oura --key-file {} info",
-        out.display()
+        "\nPaired. Use it with:  oura {usage} info"
     );
     let _ = client.transport().disconnect().await;
     Ok(())
@@ -654,7 +732,7 @@ async fn cmd_info(cli: &Cli, key: &Option<[u8; 16]>) -> Result<()> {
             Err(e) => println!("Battery  : <{e}>"),
         }
     } else {
-        println!("Battery  : <pass --key-file to read (auth required)>");
+        println!("Battery  : <pass --key-file or --keychain to read (auth required)>");
     }
 
     let _ = client.transport().disconnect().await;
@@ -706,7 +784,7 @@ async fn cmd_factory_reset(cli: &Cli, key: &Option<[u8; 16]>, yes: bool) -> Resu
 async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<()> {
     let key = key
         .as_ref()
-        .ok_or_else(|| anyhow!("sync requires --key-file (history events are auth-gated)"))?;
+        .ok_or_else(|| anyhow!("sync requires an auth key: --key-file, --keychain or --key-stdin (history events are auth-gated)"))?;
 
     let client = connect(cli).await?;
     client.authenticate(key).await.context("authenticating")?;
