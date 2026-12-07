@@ -66,3 +66,32 @@ OURA_EXTRA_ARGS="--sim --sim-state /tmp/ring.state" OURA_KEYCHAIN_ACCOUNT=sim \
 ```
 
 (Pair the sim first with `oura --sim --sim-state /tmp/ring.state --keychain sim pair`.)
+
+## 4. Schedule it with launchd
+
+```bash
+scripts/install-launchd.sh --sim        # rehearse against the simulated ring
+scripts/install-launchd.sh              # real ring (Keychain account "ring")
+scripts/install-launchd.sh --uninstall
+```
+
+The installer copies the binary and wrapper to `~/.local`, and pairs the sim if needed.
+It reads the key once interactively, so any Keychain prompt appears while you are
+there. It then loads `~/Library/LaunchAgents/com.open_oura.sync.plist`. The job runs
+on load, at 07:30, at 21:30 and at each login. A run missed while the Mac sleeps
+happens on wake.
+
+The sim install keeps everything in `~/.local/state/open_oura-sim`, separate from the
+real database under `~/Library/Application Support/open_oura`. Installing one mode
+replaces the other's job; the data stays.
+
+Useful commands:
+
+```bash
+launchctl kickstart gui/$(id -u)/com.open_oura.sync              # run now
+launchctl print gui/$(id -u)/com.open_oura.sync | grep -E 'runs|last exit'
+```
+
+Not covered by the sim: whether macOS lets a launchd job use Bluetooth. The first
+real run may raise a Bluetooth permission prompt for `oura`, or be denied silently.
+Check `sync.log` after the first scheduled run with the real ring.

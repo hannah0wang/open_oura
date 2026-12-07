@@ -1,0 +1,127 @@
+#!/bin/bash
+# install-launchd.sh — install (or remove) the scheduled sync LaunchAgent.
+#
+#   scripts/install-launchd.sh            real ring: Keychain account "ring"
+#   scripts/install-launchd.sh --sim      simulated ring, separate data dir and
+#                                         Keychain account "sim" (pairs it if needed)
+#   scripts/install-launchd.sh --uninstall
+#
+# Runs at 07:30 and 21:30 and at login. If the Mac is asleep at a scheduled time,
+# launchd runs the job once on wake.
+#
+# What it installs:
+#   ~/.local/bin/oura                          stable copy of target/release/oura
+#   ~/.local/libexec/open_oura/oura-sync.sh    copy of the wrapper
+#   ~/Library/LaunchAgents/<label>.plist       the job
+#
+# Re-running it updates the copies and reloads the job. Copying a rebuilt binary
+# invalidates the Keychain item's trust in it (see docs/unattended-sync.md), so the
+# installer re-checks Keychain access interactively afterwards.
+
+set -euo pipefail
+
+LABEL="com.open_oura.sync"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+BIN_DIR="$HOME/.local/bin"
+LIBEXEC="$HOME/.local/libexec/open_oura"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+MODE=real
+case "${1:-}" in
+    --sim) MODE=sim ;;
+    --uninstall) MODE=uninstall ;;
+    "") ;;
+    *) echo "usage: $0 [--sim | --uninstall]" >&2; exit 64 ;;
+esac
+
+unload() { launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true; }
+
+if [ "$MODE" = uninstall ]; then
+    unload
+    rm -f "$PLIST"
+    echo "Removed $LABEL. Left in place: $BIN_DIR/oura, $LIBEXEC, data and logs."
+    exit 0
+fi
+
+SRC_BIN="$REPO/target/release/oura"
+[ -x "$SRC_BIN" ] || { echo "build first: cargo build --release" >&2; exit 1; }
+
+if [ "$MODE" = sim ]; then
+    # No spaces in this path: it ends up inside OURA_EXTRA_ARGS, which is word-split.
+    DATA_DIR="$HOME/.local/state/open_oura-sim"
+    ACCOUNT="sim"
+    EXTRA_ARGS="--sim --sim-state $DATA_DIR/ring.state"
+else
+    DATA_DIR="$HOME/Library/Application Support/open_oura"
+    ACCOUNT="ring"
+    EXTRA_ARGS=""
+fi
+
+unload
+mkdir -p "$BIN_DIR" "$LIBEXEC" "$DATA_DIR/logs" "$(dirname "$PLIST")"
+
+if ! cmp -s "$SRC_BIN" "$BIN_DIR/oura"; then
+    install -m 755 "$SRC_BIN" "$BIN_DIR/oura"
+    echo "Installed $BIN_DIR/oura (new build)"
+fi
+install -m 755 "$REPO/scripts/oura-sync.sh" "$LIBEXEC/oura-sync.sh"
+
+OURA="$BIN_DIR/oura"
+# shellcheck disable=SC2086
+if [ "$MODE" = sim ] && ! $OURA $EXTRA_ARGS --keychain "$ACCOUNT" info 2>/dev/null | grep -q '^Battery  : [0-9]'; then
+    echo "Pairing the simulated ring into Keychain account '$ACCOUNT'..."
+    rm -f "$DATA_DIR/ring.state"
+    $OURA $EXTRA_ARGS --keychain "$ACCOUNT" pair >/dev/null
+    $OURA $EXTRA_ARGS --keychain "$ACCOUNT" features --enable-hr --enable-spo2 >/dev/null 2>&1 || true
+fi
+
+# Read the key once here, interactively: if this build is new to the Keychain item,
+# macOS asks now (click "Always Allow") instead of during an unattended run.
+echo "Checking Keychain access for $OURA (approve with 'Always Allow' if asked)..."
+# shellcheck disable=SC2086
+if $OURA $EXTRA_ARGS --keychain "$ACCOUNT" info 2>&1 | grep -q '^Battery  : [0-9]'; then
+    echo "  ok"
+else
+    echo "  could not authenticate (no ring in range, or not paired yet: oura --keychain $ACCOUNT pair)"
+fi
+
+xml() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+env_entry() { printf '        <key>%s</key><string>%s</string>\n' "$1" "$(printf '%s' "$2" | xml)"; }
+
+cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$(printf '%s' "$LIBEXEC/oura-sync.sh" | xml)</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+$(env_entry PATH "/usr/bin:/bin:/usr/sbin:/sbin")
+$(env_entry OURA_BIN "$OURA")
+$(env_entry OURA_DATA_DIR "$DATA_DIR")
+$(env_entry OURA_KEYCHAIN_ACCOUNT "$ACCOUNT")
+$(env_entry OURA_EXTRA_ARGS "$EXTRA_ARGS")
+    </dict>
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>30</integer></dict>
+        <dict><key>Hour</key><integer>21</integer><key>Minute</key><integer>30</integer></dict>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>StandardOutPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
+    <key>StandardErrorPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$PLIST"
+
+launchctl bootstrap "$DOMAIN" "$PLIST"
+echo "Loaded $LABEL ($MODE). It runs now, at 07:30, at 21:30 and at each login."
+echo "Log: $DATA_DIR/logs/sync.log"
