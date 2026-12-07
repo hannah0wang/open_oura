@@ -93,6 +93,8 @@ State-changing and destructive commands are hidden behind `--include-state` and
 - [`docs/security-observations.md`](docs/security-observations.md): findings-only
   notes on the model/firmware encryption (the "what", not the "how" — no keys,
   endpoints, or procedures).
+- [`docs/simulated-ring.md`](docs/simulated-ring.md): `oura --sim`, a simulated
+  ring for developing and testing the sync pipeline without hardware.
 - [`docs/architecture.md`](docs/architecture.md): the fetch/interpret/apply crate
   layering and where to add things.
 - [`docs/algorithms/README.md`](docs/algorithms/README.md): the on-device ecore

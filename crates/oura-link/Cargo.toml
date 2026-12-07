@@ -33,3 +33,5 @@ libc = "0.2"
 [features]
 default = ["ble"]
 ble = ["dep:btleplug", "dep:windows"]
+# A simulated ring (`sim::SimRing`) for exercising the stack without hardware.
+sim = []
