@@ -130,3 +130,21 @@ are `0700`, and the database, logs and stamps are `0600`.
 
 On battery the Mac idle-sleeps, which pauses a running sync and the wrapper's
 timeout clock alike. launchd runs a missed 07:30 or 21:30 job on wake.
+
+## 8. Alerts
+
+`scripts/oura-check.sh` runs as its own job (`com.open_oura.check`) every 2 hours and
+at login, separately from the sync job, so it still fires when syncs fail or
+never start. It sends macOS notifications:
+
+| Alert | When | Clears |
+|---|---|---|
+| Oura ring not syncing | no verified sync for `OURA_STALE_HOURS` (36). Before the first success it measures from the first check, so a setup that never works still alerts. | sends "syncing again" after the next verified sync |
+| Oura ring battery low | latest `battery_percent` reading below `OURA_BATTERY_ALERT` (10; 0 disables) | re-armed by a reading at or above the threshold |
+
+Each alert fires once, not every 2 hours. `oura sync` now records the ring's
+battery in `readings` on every sync. State is kept in `alerts/` and the log in
+`logs/check.log`. Notifications come from `osascript`, so macOS lists them under
+Script Editor in System Settings > Notifications; make sure they are allowed
+there. For other channels, `OURA_NOTIFY_CMD` receives the title and message as
+`$1` and `$2`.

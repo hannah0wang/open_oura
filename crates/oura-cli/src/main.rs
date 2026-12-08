@@ -814,6 +814,18 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
     let store = Store::open(&cli.db)?;
     store.upsert_device(&serial, None, info.as_ref())?;
 
+    // Record the battery level on every sync, so alerts and dashboards can read it
+    // offline. Best effort: a failed read is not a failed sync.
+    match client.battery().await {
+        Ok(b) => {
+            if let Err(e) = store.insert_battery(&serial, &b) {
+                eprintln!("warning: could not store battery level ({e})");
+            }
+            println!("Battery: {}%", b.percent);
+        }
+        Err(e) => tracing::debug!("battery read failed: {e}"),
+    }
+
     let cursor = store.cursor(&serial)?;
     println!("Syncing events for {serial} from cursor {cursor} ...");
 

@@ -1,18 +1,20 @@
 #!/bin/bash
-# install-launchd.sh — install (or remove) the scheduled sync LaunchAgent.
+# install-launchd.sh — install (or remove) the scheduled sync and alert LaunchAgents.
 #
 #   scripts/install-launchd.sh            real ring: Keychain account "ring"
 #   scripts/install-launchd.sh --sim      simulated ring, separate data dir and
 #                                         Keychain account "sim" (pairs it if needed)
 #   scripts/install-launchd.sh --uninstall
 #
-# Runs at 07:30 and 21:30 and at login. If the Mac is asleep at a scheduled time,
-# launchd runs the job once on wake.
+# The sync job runs at 07:30 and 21:30 and at login. If the Mac is asleep at a
+# scheduled time, launchd runs the job once on wake. The alert job
+# (oura-check.sh) runs every 2 hours and at login, independently of the sync job.
 #
 # What it installs:
 #   ~/.local/bin/oura                          stable copy of target/release/oura
 #   ~/.local/libexec/open_oura/oura-sync.sh    copy of the wrapper
-#   ~/Library/LaunchAgents/<label>.plist       the job
+#   ~/.local/libexec/open_oura/oura-check.sh   copy of the alert check
+#   ~/Library/LaunchAgents/<label>.plist       the two jobs
 #
 # Re-running it updates the copies and reloads the job. Copying a rebuilt binary
 # invalidates the Keychain item's trust in it (see docs/unattended-sync.md), so the
@@ -22,10 +24,12 @@ set -euo pipefail
 umask 077
 
 LABEL="com.open_oura.sync"
+CHECK_LABEL="com.open_oura.check"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$HOME/.local/bin"
 LIBEXEC="$HOME/.local/libexec/open_oura"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+CHECK_PLIST="$HOME/Library/LaunchAgents/$CHECK_LABEL.plist"
 DOMAIN="gui/$(id -u)"
 
 MODE=real
@@ -36,12 +40,15 @@ case "${1:-}" in
     *) echo "usage: $0 [--sim | --uninstall]" >&2; exit 64 ;;
 esac
 
-unload() { launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true; }
+unload() {
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    launchctl bootout "$DOMAIN/$CHECK_LABEL" 2>/dev/null || true
+}
 
 if [ "$MODE" = uninstall ]; then
     unload
-    rm -f "$PLIST"
-    echo "Removed $LABEL. Left in place: $BIN_DIR/oura, $LIBEXEC, data and logs."
+    rm -f "$PLIST" "$CHECK_PLIST"
+    echo "Removed $LABEL and $CHECK_LABEL. Left in place: $BIN_DIR/oura, $LIBEXEC, data and logs."
     exit 0
 fi
 
@@ -80,6 +87,7 @@ else
     echo "Installed $BIN_DIR/oura (new build; macOS may ask again for Bluetooth and Keychain access)"
 fi
 install -m 755 "$REPO/scripts/oura-sync.sh" "$LIBEXEC/oura-sync.sh"
+install -m 755 "$REPO/scripts/oura-check.sh" "$LIBEXEC/oura-check.sh"
 
 OURA="$BIN_DIR/oura"
 # shellcheck disable=SC2086
@@ -137,6 +145,35 @@ $(env_entry OURA_EXTRA_ARGS "$EXTRA_ARGS")
 EOF
 plutil -lint -s "$PLIST"
 
+cat >"$CHECK_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$CHECK_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>$(printf '%s' "$LIBEXEC/oura-check.sh" | xml)</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+$(env_entry PATH "/usr/bin:/bin:/usr/sbin:/sbin")
+$(env_entry OURA_DATA_DIR "$DATA_DIR")
+    </dict>
+    <key>StartInterval</key><integer>7200</integer>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>Umask</key><integer>63</integer>
+    <key>StandardOutPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
+    <key>StandardErrorPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
+</dict>
+</plist>
+EOF
+plutil -lint -s "$CHECK_PLIST"
+
 launchctl bootstrap "$DOMAIN" "$PLIST"
+launchctl bootstrap "$DOMAIN" "$CHECK_PLIST"
 echo "Loaded $LABEL ($MODE). It runs now, at 07:30, at 21:30 and at each login."
-echo "Log: $DATA_DIR/logs/sync.log"
+echo "Loaded $CHECK_LABEL: alerts if no sync for 36 h or battery < 10%; checks every 2 h."
+echo "Logs: $DATA_DIR/logs/sync.log, $DATA_DIR/logs/check.log"
