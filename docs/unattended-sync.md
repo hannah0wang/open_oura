@@ -92,6 +92,41 @@ launchctl kickstart gui/$(id -u)/com.open_oura.sync              # run now
 launchctl print gui/$(id -u)/com.open_oura.sync | grep -E 'runs|last exit'
 ```
 
-Not covered by the sim: whether macOS lets a launchd job use Bluetooth. The first
-real run may raise a Bluetooth permission prompt for `oura`, or be denied silently.
-Check `sync.log` after the first scheduled run with the real ring.
+## 5. Bluetooth under launchd
+
+macOS attributes Bluetooth use to the "responsible" process. From Terminal, that is
+Terminal. Under launchd, it is `oura` itself, and CoreBluetooth only works for a
+binary that declares `NSBluetoothAlwaysUsageDescription`. The CLI embeds an
+Info.plist that declares it (`crates/oura-cli/build.rs`). The installer signs the
+installed copy with the identifier `io.github.open-oura.cli`. Approve it once under
+**System Settings > Privacy & Security > Bluetooth** (it appears as "oura" or
+"open_oura CLI").
+
+Observed on macOS (2026-12-08, no ring present):
+
+| Binary | From a shell | Under launchd |
+|---|---|---|
+| No Info.plist (before) | scan hung indefinitely | scan hung indefinitely |
+| Info.plist + signed | scan completed in 5 s | clear error after 15 s until approved |
+
+Waiting for Bluetooth is bounded (15 s) regardless, so a missing permission fails
+fast with an explanation instead of using up the wrapper's 5-minute timeout.
+
+Ad-hoc signatures identify one exact build, so every rebuild needs approval again.
+Signing with a stable identity avoids that:
+`OURA_CODESIGN_IDENTITY="Apple Development: ..." scripts/install-launchd.sh`.
+
+## 6. Locks and permissions
+
+`oura sync` takes an exclusive `flock` on `<db>.lock`. A second sync on the same
+database exits immediately with an error, whoever started it. The kernel releases
+the lock if the process dies. The wrapper keeps its own lock as well, which also
+covers its retry backoff.
+
+The wrapper and the installer run with `umask 077`. The data and log directories
+are `0700`, and the database, logs and stamps are `0600`.
+
+## 7. Sleep
+
+On battery the Mac idle-sleeps, which pauses a running sync and the wrapper's
+timeout clock alike. launchd runs a missed 07:30 or 21:30 job on wake.

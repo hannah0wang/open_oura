@@ -18,6 +18,12 @@ use oura_protocol::protocol;
 /// handshake hangs the caller forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on getting a powered, authorized adapter and starting a scan. On
+/// macOS, CoreBluetooth never reports ready to a process that lacks Bluetooth
+/// permission (or whose permission prompt is still unanswered), and btleplug waits
+/// for it indefinitely: `--scan-timeout` alone never fires.
+const ADAPTER_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// A ring discovered while scanning.
 #[derive(Clone, Debug)]
 pub struct Discovered {
@@ -47,6 +53,29 @@ async fn first_adapter() -> Result<btleplug::platform::Adapter> {
         .ok_or_else(|| Error::Ble("no Bluetooth adapter found".into()))
 }
 
+/// Get the first adapter and start scanning for the Oura service, failing with a
+/// clear error instead of hanging when Bluetooth never becomes available.
+async fn start_scanning() -> Result<btleplug::platform::Adapter> {
+    let ready = async {
+        let adapter = first_adapter().await?;
+        adapter
+            .start_scan(ScanFilter {
+                services: vec![protocol::OURA_SERVICE],
+            })
+            .await?;
+        Ok::<_, Error>(adapter)
+    };
+    match tokio::time::timeout(ADAPTER_TIMEOUT, ready).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Ble(format!(
+            "Bluetooth did not become available within {}s. Check that Bluetooth is on and \
+             that this program (or the terminal running it) is allowed under System \
+             Settings > Privacy & Security > Bluetooth, and answer any pending prompt",
+            ADAPTER_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
 /// Whether an advertised local name matches `--name`.
 ///
 /// Scan already requires the Oura service UUID, so the name is only a secondary
@@ -68,12 +97,7 @@ pub fn name_matches(advertised: &str, needle: &str) -> bool {
 /// Scan for Oura rings advertising the service, filtered by case-insensitive name
 /// substring. Returns candidates sorted by signal strength (strongest first).
 pub async fn scan(name_contains: &str, timeout: Duration) -> Result<Vec<Discovered>> {
-    let adapter = first_adapter().await?;
-    adapter
-        .start_scan(ScanFilter {
-            services: vec![protocol::OURA_SERVICE],
-        })
-        .await?;
+    let adapter = start_scanning().await?;
 
     let deadline = Instant::now() + timeout;
     let mut found: Vec<Discovered> = Vec::new();
@@ -120,12 +144,7 @@ impl BleTransport {
         address: Option<&str>,
         scan_timeout: Duration,
     ) -> Result<Self> {
-        let adapter = first_adapter().await?;
-        adapter
-            .start_scan(ScanFilter {
-                services: vec![protocol::OURA_SERVICE],
-            })
-            .await?;
+        let adapter = start_scanning().await?;
 
         let deadline = Instant::now() + scan_timeout;
         let mut chosen: Option<(Peripheral, i16)> = None;

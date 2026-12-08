@@ -253,6 +253,31 @@ mod keychain {
     }
 }
 
+/// Take an exclusive, non-blocking lock on `<db>.lock` (flock on Unix). Held until
+/// the returned file is dropped; released by the kernel if the process exits.
+fn lock_database(db: &Path) -> Result<std::fs::File> {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".lock");
+    let path = PathBuf::from(name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening lock file {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(anyhow!(
+            "another sync is already using {} (lock {})",
+            db.display(),
+            path.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 /// Generate a random 16-byte auth key from the OS CSPRNG.
 fn generate_key() -> Result<[u8; 16]> {
     let mut key = [0u8; 16];
@@ -756,6 +781,9 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
     let key = key
         .as_ref()
         .ok_or_else(|| anyhow!("sync requires an auth key: --key-file, --keychain or --key-stdin (history events are auth-gated)"))?;
+    // One sync per database at a time, whoever starts it (the scheduled wrapper, a
+    // manual run, another tool). The kernel drops the lock if this process dies.
+    let _lock = lock_database(&cli.db)?;
 
     let client = connect(cli).await?;
     client.authenticate(key).await.context("authenticating")?;

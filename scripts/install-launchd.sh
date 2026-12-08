@@ -19,6 +19,7 @@
 # installer re-checks Keychain access interactively afterwards.
 
 set -euo pipefail
+umask 077
 
 LABEL="com.open_oura.sync"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -60,10 +61,23 @@ fi
 
 unload
 mkdir -p "$BIN_DIR" "$LIBEXEC" "$DATA_DIR/logs" "$(dirname "$PLIST")"
+chmod 700 "$DATA_DIR" "$DATA_DIR/logs"
 
-if ! cmp -s "$SRC_BIN" "$BIN_DIR/oura"; then
-    install -m 755 "$SRC_BIN" "$BIN_DIR/oura"
-    echo "Installed $BIN_DIR/oura (new build)"
+# Sign the installed copy with a fixed identifier (the CLI's embedded Info.plist
+# declares Bluetooth use under the same id). Ad-hoc ("-") by default; set
+# OURA_CODESIGN_IDENTITY to an "Apple Development: ..." identity so Bluetooth and
+# Keychain approvals survive rebuilds.
+SIGN_ID="io.github.open-oura.cli"
+STAGED="$(mktemp "$BIN_DIR/.oura.XXXXXX")"
+cp "$SRC_BIN" "$STAGED"
+codesign --force --sign "${OURA_CODESIGN_IDENTITY:--}" --identifier "$SIGN_ID" "$STAGED" 2>/dev/null
+codesign --verify --strict "$STAGED"
+if cmp -s "$STAGED" "$BIN_DIR/oura"; then
+    rm -f "$STAGED"
+else
+    chmod 755 "$STAGED"
+    mv -f "$STAGED" "$BIN_DIR/oura"
+    echo "Installed $BIN_DIR/oura (new build; macOS may ask again for Bluetooth and Keychain access)"
 fi
 install -m 755 "$REPO/scripts/oura-sync.sh" "$LIBEXEC/oura-sync.sh"
 
@@ -115,6 +129,7 @@ $(env_entry OURA_EXTRA_ARGS "$EXTRA_ARGS")
     </array>
     <key>RunAtLoad</key><true/>
     <key>ProcessType</key><string>Background</string>
+    <key>Umask</key><integer>63</integer>
     <key>StandardOutPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
     <key>StandardErrorPath</key><string>$(printf '%s' "$DATA_DIR/logs/launchd.log" | xml)</string>
 </dict>
