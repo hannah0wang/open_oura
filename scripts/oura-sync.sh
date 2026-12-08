@@ -27,6 +27,8 @@
 #             4 configuration error
 
 set -u
+# Health data and logs: owner-only for everything this run creates.
+umask 077
 
 OURA_BIN="${OURA_BIN:-$HOME/.local/bin/oura}"
 OURA_DATA_DIR="${OURA_DATA_DIR:-$HOME/Library/Application Support/open_oura}"
@@ -45,6 +47,7 @@ STAMP="$OURA_DATA_DIR/last_success"
 LOG_MAX_BYTES=$((5 * 1024 * 1024))
 
 mkdir -p "$LOG_DIR" || exit 4
+chmod 700 "$OURA_DATA_DIR" "$LOG_DIR" 2>/dev/null
 
 # Rotate before writing: keep one previous log.
 if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt "$LOG_MAX_BYTES" ]; then
