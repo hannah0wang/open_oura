@@ -79,9 +79,11 @@ STAGED="$(mktemp "$BIN_DIR/.oura.XXXXXX")"
 cp "$SRC_BIN" "$STAGED"
 codesign --force --sign "${OURA_CODESIGN_IDENTITY:--}" --identifier "$SIGN_ID" "$STAGED" 2>/dev/null
 codesign --verify --strict "$STAGED"
+BIN_CHANGED=0
 if cmp -s "$STAGED" "$BIN_DIR/oura"; then
     rm -f "$STAGED"
 else
+    BIN_CHANGED=1
     chmod 755 "$STAGED"
     mv -f "$STAGED" "$BIN_DIR/oura"
     echo "Installed $BIN_DIR/oura (new build; macOS may ask again for Bluetooth and Keychain access)"
@@ -90,17 +92,27 @@ install -m 755 "$REPO/scripts/oura-sync.sh" "$LIBEXEC/oura-sync.sh"
 install -m 755 "$REPO/scripts/oura-check.sh" "$LIBEXEC/oura-check.sh"
 
 OURA="$BIN_DIR/oura"
-# shellcheck disable=SC2086
-if [ "$MODE" = sim ] && ! $OURA $EXTRA_ARGS --keychain "$ACCOUNT" info 2>/dev/null | grep -q '^Battery  : [0-9]'; then
-    echo "Pairing the simulated ring into Keychain account '$ACCOUNT'..."
-    rm -f "$DATA_DIR/ring.state"
+# Sim mode never needs a Keychain prompt: the sim key is throwaway, so after a new
+# build (or on first install) re-pair with the installed binary itself. The program
+# that creates a Keychain item is trusted by it without asking. Dropping only the
+# key from the sim state is a factory reset that keeps the ring's clock and
+# history, so the existing database and its sync cursor stay valid.
+if [ "$MODE" = sim ] && { [ "$BIN_CHANGED" = 1 ] || [ ! -f "$DATA_DIR/ring.state" ]; }; then
+    echo "Re-pairing the simulated ring with the installed binary (no Keychain prompt)..."
+    security delete-generic-password -s open_oura -a "$ACCOUNT" >/dev/null 2>&1 || true
+    if [ -f "$DATA_DIR/ring.state" ]; then
+        sed -i '' '/^key=/d' "$DATA_DIR/ring.state"
+    fi
+    # shellcheck disable=SC2086
     $OURA $EXTRA_ARGS --keychain "$ACCOUNT" pair >/dev/null
+    # shellcheck disable=SC2086
     $OURA $EXTRA_ARGS --keychain "$ACCOUNT" features --enable-hr --enable-spo2 >/dev/null 2>&1 || true
 fi
 
 # Read the key once here, interactively: if this build is new to the Keychain item,
-# macOS asks now (click "Always Allow") instead of during an unattended run.
-echo "Checking Keychain access for $OURA (approve with 'Always Allow' if asked)..."
+# macOS asks now instead of during an unattended run. Click "Always Allow" (not
+# "Allow"): "Allow" covers only this one read, and the scheduled sync would ask again.
+echo "Checking Keychain access for $OURA. If macOS asks, click 'Always Allow', not 'Allow'..."
 # shellcheck disable=SC2086
 if $OURA $EXTRA_ARGS --keychain "$ACCOUNT" info 2>&1 | grep -q '^Battery  : [0-9]'; then
     echo "  ok"
