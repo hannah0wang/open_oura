@@ -24,7 +24,7 @@
 #
 # Exit codes: 0 synced and verified · 1 sync failed after all retries ·
 #             2 database failed its integrity check · 3 another run holds the lock ·
-#             4 configuration error
+#             4 configuration error · 5 Keychain access refused (not retried)
 
 set -u
 # Health data and logs: owner-only for everything this run creates.
@@ -96,6 +96,7 @@ trap 'log "interrupted"; exit 130' INT TERM
 # --- one attempt, with a timeout ----------------------------------------------
 # Runs oura in the background and polls it; on timeout sends TERM, then KILL.
 run_attempt() {
+    ATTEMPT_START=$(stat -f %z "$LOG" 2>/dev/null || echo 0)
     # shellcheck disable=SC2086  # OURA_EXTRA_ARGS is deliberately word-split
     "$OURA_BIN" $OURA_EXTRA_ARGS --keychain "$OURA_KEYCHAIN_ACCOUNT" --db "$OURA_DB" sync \
         </dev/null >>"$LOG" 2>&1 &
@@ -133,6 +134,12 @@ while :; do
         break
     fi
     log "attempt $attempt failed (exit $rc)"
+    # A Keychain refusal (no approval for this build, prompt dismissed, or no UI
+    # in dark wake) does not fix itself, and each retry raises the dialog again.
+    if tail -c +"$((ATTEMPT_START + 1))" "$LOG" | grep -q "reading Keychain item"; then
+        log "Keychain refused the key; not retrying. Run scripts/install-launchd.sh and click 'Always Allow'."
+        exit 5
+    fi
     if [ "$attempt" -ge "$OURA_RETRIES" ]; then
         log "sync FAILED after $attempt attempts"
         exit 1

@@ -148,3 +148,24 @@ battery in `readings` on every sync. State is kept in `alerts/` and the log in
 Script Editor in System Settings > Notifications; make sure they are allowed
 there. For other channels, `OURA_NOTIFY_CMD` receives the title and message as
 `$1` and `$2`.
+
+## 9. Keychain prompts
+
+A Keychain item trusts the exact build that created it, or that you approved with
+**Always Allow**. A self-signed signing certificate does not change that, because
+the Keychain groups apps by Apple Team ID and self-signed certificates have none
+(tested 2026-12-08). In practice:
+
+- **Day to day:** no prompts.
+- **After installing a new build (real ring):** one prompt during
+  `install-launchd.sh`. Click **Always Allow**. "Allow" covers that single read, and
+  the next scheduled sync asks again. During a dark wake (lid closed), macOS cannot
+  show the prompt at all, so the run fails with `In dark wake, no UI possible`.
+- **Sim mode:** never prompts. The installer re-pairs the simulated ring with the
+  newly installed binary, which then owns the item.
+- **The wrapper does not retry Keychain refusals** (exit 5). A retry cannot fix
+  them, and it would only raise the dialog again. The stale-sync alert reports it if
+  it persists.
+
+To stop prompting on updates for the real ring, sign with an Apple Development
+certificate, which carries a Team ID: `OURA_CODESIGN_IDENTITY="Apple Development: ..."`.
