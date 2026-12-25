@@ -51,8 +51,8 @@ What it adds around `oura sync`:
 | Concern | Behaviour |
 |---|---|
 | Concurrency | `mkdir` lock with owner PID; a lock left by a dead run is cleared. Exit 3 if busy. |
-| Hangs | Per-attempt timeout (`OURA_TIMEOUT`, 300 s): TERM, then KILL. |
-| Flaky BLE | `OURA_RETRIES` attempts (3), backoff doubling from `OURA_BACKOFF` (30 s). |
+| Hangs | `oura sync` stops itself at `OURA_TIMEOUT` (1800 s, passed as `--deadline-mins`), and every BLE write and disconnect has its own deadline. The wrapper kills it (TERM, then KILL) 2 minutes after that, as a backstop. |
+| Flaky BLE | `oura sync` retries itself: `OURA_RETRIES` attempts (5, passed as `--attempts`), 5 s backoff doubling to 60 s, resuming from the last committed batch. A wrong key or a storage error is not retried. |
 | Logging | `~/Library/Application Support/open_oura/logs/sync.log`, rotated at 5 MB. |
 | Integrity | `PRAGMA quick_check` after each sync. Exit 2 on failure. |
 | Staleness | Writes the epoch time to `last_success` only after a verified sync. |
@@ -110,7 +110,7 @@ Observed on macOS (2026-12-08, no ring present):
 | Info.plist + signed | scan completed in 5 s | clear error after 15 s until approved |
 
 Waiting for Bluetooth is bounded (15 s) regardless, so a missing permission fails
-fast with an explanation instead of using up the wrapper's 5-minute timeout.
+fast with an explanation instead of using up the sync's deadline.
 
 Ad-hoc signatures identify one exact build, so every rebuild needs approval again.
 Signing with a stable identity avoids that:
@@ -120,8 +120,8 @@ Signing with a stable identity avoids that:
 
 `oura sync` takes an exclusive `flock` on `<db>.lock`. A second sync on the same
 database exits immediately with an error, whoever started it. The kernel releases
-the lock if the process dies. The wrapper keeps its own lock as well, which also
-covers its retry backoff.
+the lock if the process dies, and `oura sync` holds it across its own retries.
+The wrapper keeps its own lock as well.
 
 The wrapper and the installer run with `umask 077`. The data and log directories
 are `0700`, and the database, logs and stamps are `0600`.

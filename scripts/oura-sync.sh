@@ -3,9 +3,12 @@
 #
 # Adds what a scheduled run needs and the CLI does not do by itself:
 #   * a lock, so two runs never talk to the ring at once (macOS has no flock)
-#   * a hard timeout per attempt (a stuck BLE link, or a Keychain prompt nobody
-#     answers, would otherwise hang forever)
-#   * retries with exponential backoff
+#   * a backstop timeout: `oura sync` bounds itself (--deadline-mins), and the
+#     wrapper kills it shortly after that in case something outside the sync
+#     loop hangs (e.g. a Keychain prompt nobody answers)
+#   * retries are done by `oura sync` itself (--attempts): it reconnects and
+#     resumes from the last committed batch, with backoff, and does not retry a
+#     wrong key or a storage error
 #   * a timestamped log with size-based rotation
 #   * a SQLite integrity check after every sync
 #   * a last-success stamp, for a staleness alert to read
@@ -16,13 +19,13 @@
 #   OURA_DB                SQLite database        (default: $OURA_DATA_DIR/oura.db)
 #   OURA_KEYCHAIN_ACCOUNT  Keychain account holding the auth key (default: ring)
 #   OURA_EXTRA_ARGS        extra global args, e.g. "--sim --sim-state /path/x.state"
-#   OURA_TIMEOUT           seconds per attempt    (default: 300)
-#   OURA_RETRIES           attempts in total      (default: 3)
-#   OURA_BACKOFF           first retry delay, s   (default: 30; doubles each retry)
+#   OURA_TIMEOUT           seconds for the whole sync, retries included
+#                          (default: 1800; passed as --deadline-mins)
+#   OURA_RETRIES           connection attempts    (default: 5; passed as --attempts)
 #   OURA_POST_SYNC         command run after a successful, verified sync
 #                          (e.g. a backup script); its failure is logged, not fatal
 #
-# Exit codes: 0 synced and verified · 1 sync failed after all retries ·
+# Exit codes: 0 synced and verified · 1 sync failed (after oura's own retries) ·
 #             2 database failed its integrity check · 3 another run holds the lock ·
 #             4 configuration error · 5 Keychain access refused (not retried)
 
@@ -35,9 +38,13 @@ OURA_DATA_DIR="${OURA_DATA_DIR:-$HOME/Library/Application Support/open_oura}"
 OURA_DB="${OURA_DB:-$OURA_DATA_DIR/oura.db}"
 OURA_KEYCHAIN_ACCOUNT="${OURA_KEYCHAIN_ACCOUNT:-ring}"
 OURA_EXTRA_ARGS="${OURA_EXTRA_ARGS:-}"
-OURA_TIMEOUT="${OURA_TIMEOUT:-300}"
-OURA_RETRIES="${OURA_RETRIES:-3}"
-OURA_BACKOFF="${OURA_BACKOFF:-30}"
+OURA_TIMEOUT="${OURA_TIMEOUT:-1800}"
+OURA_RETRIES="${OURA_RETRIES:-5}"
+# oura sync's own deadline, in whole minutes (rounded up, at least 1).
+DEADLINE_MINS=$(( (OURA_TIMEOUT + 59) / 60 ))
+# The wrapper's kill comes after oura's deadline, so oura normally stops itself
+# cleanly first; this only catches a hang outside its sync loop.
+BACKSTOP=$(( DEADLINE_MINS * 60 + 120 ))
 OURA_POST_SYNC="${OURA_POST_SYNC:-}"
 
 LOG_DIR="$OURA_DATA_DIR/logs"
@@ -93,18 +100,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'log "interrupted"; exit 130' INT TERM
 
-# --- one attempt, with a timeout ----------------------------------------------
-# Runs oura in the background and polls it; on timeout sends TERM, then KILL.
-run_attempt() {
-    ATTEMPT_START=$(stat -f %z "$LOG" 2>/dev/null || echo 0)
+# --- the sync, with a backstop timeout ----------------------------------------
+# Runs oura in the background and polls it; past the backstop sends TERM, then KILL.
+run_sync() {
+    RUN_START=$(stat -f %z "$LOG" 2>/dev/null || echo 0)
     # shellcheck disable=SC2086  # OURA_EXTRA_ARGS is deliberately word-split
     "$OURA_BIN" $OURA_EXTRA_ARGS --keychain "$OURA_KEYCHAIN_ACCOUNT" --db "$OURA_DB" sync \
+        --attempts "$OURA_RETRIES" --deadline-mins "$DEADLINE_MINS" \
         </dev/null >>"$LOG" 2>&1 &
     CHILD=$!
     local waited=0
     while kill -0 "$CHILD" 2>/dev/null; do
-        if [ "$waited" -ge "$OURA_TIMEOUT" ]; then
-            log "attempt timed out after ${OURA_TIMEOUT}s; stopping oura (pid $CHILD)"
+        if [ "$waited" -ge "$BACKSTOP" ]; then
+            log "oura still running after ${BACKSTOP}s (past its own deadline); stopping it (pid $CHILD)"
             kill -TERM "$CHILD" 2>/dev/null
             sleep 5
             kill -KILL "$CHILD" 2>/dev/null
@@ -122,33 +130,23 @@ run_attempt() {
 }
 
 # --- main -------------------------------------------------------------------
-log "sync start (db=$OURA_DB, timeout=${OURA_TIMEOUT}s, retries=$OURA_RETRIES)"
+log "sync start (db=$OURA_DB, attempts=$OURA_RETRIES, deadline=${DEADLINE_MINS}m)"
+if [ -n "${OURA_BACKOFF:-}" ]; then
+    log "note: OURA_BACKOFF is no longer used; oura sync backs off on its own (5 s, doubling)"
+fi
 
-attempt=1
-delay="$OURA_BACKOFF"
-while :; do
-    log "attempt $attempt/$OURA_RETRIES"
-    run_attempt
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-        break
-    fi
-    log "attempt $attempt failed (exit $rc)"
+run_sync
+rc=$?
+if [ "$rc" -ne 0 ]; then
     # A Keychain refusal (no approval for this build, prompt dismissed, or no UI
-    # in dark wake) does not fix itself, and each retry raises the dialog again.
-    if tail -c +"$((ATTEMPT_START + 1))" "$LOG" | grep -q "reading Keychain item"; then
-        log "Keychain refused the key; not retrying. Run scripts/install-launchd.sh and click 'Always Allow'."
+    # in dark wake) does not fix itself; report it apart from a sync failure.
+    if tail -c +"$((RUN_START + 1))" "$LOG" | grep -q "reading Keychain item"; then
+        log "Keychain refused the key. Run scripts/install-launchd.sh and click 'Always Allow'."
         exit 5
     fi
-    if [ "$attempt" -ge "$OURA_RETRIES" ]; then
-        log "sync FAILED after $attempt attempts"
-        exit 1
-    fi
-    log "retrying in ${delay}s"
-    sleep "$delay"
-    attempt=$((attempt + 1))
-    delay=$((delay * 2))
-done
+    log "sync FAILED (exit $rc); progress up to the last committed batch is kept"
+    exit 1
+fi
 
 check="$(sqlite3 "$OURA_DB" 'PRAGMA quick_check;' 2>&1)"
 if [ "$check" != "ok" ]; then
