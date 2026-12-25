@@ -8,9 +8,11 @@ pub mod ble;
 pub mod client;
 pub mod error;
 mod history;
+pub mod supervisor;
 pub mod transport;
 #[cfg(all(windows, feature = "ble"))]
 mod windows_bond;
 
 pub use client::{CaptureFeature, ExerciseStart, OuraClient};
 pub use error::{Error, Result};
+pub use supervisor::{retry, RetryNotice, RetryPolicy};

@@ -70,6 +70,14 @@ enum Command {
         /// cannot be placed on the calendar and the dashboard withholds them.
         #[arg(long)]
         no_sync_time: bool,
+        /// Connection attempts before giving up. A failed attempt (ring out of
+        /// range, link lost mid-batch, a stalled BLE write) reconnects and resumes
+        /// from the last committed batch. 1 disables retries.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        attempts: u32,
+        /// Upper bound on the whole sync, all attempts and waits included.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        deadline_mins: u64,
     },
     /// Read the ring's latest cached HR / SpO2 values.
     Latest,
@@ -286,7 +294,19 @@ async fn main() -> Result<()> {
         Command::Pair => cmd_pair(&cli).await,
         Command::Info => cmd_info(&cli, &key).await,
         Command::FactoryReset { yes } => cmd_factory_reset(&cli, &key, *yes).await,
-        Command::Sync { no_sync_time, .. } => cmd_sync(&cli, &key, !*no_sync_time).await,
+        Command::Sync {
+            no_sync_time,
+            attempts,
+            deadline_mins,
+            ..
+        } => {
+            let policy = oura_link::RetryPolicy {
+                max_attempts: *attempts,
+                deadline: Duration::from_secs(deadline_mins * 60),
+                ..oura_link::RetryPolicy::default()
+            };
+            cmd_sync(&cli, &key, !*no_sync_time, &policy).await
+        }
         Command::Latest => cmd_latest(&cli, &key).await,
         Command::LiveHr { seconds, raw } => cmd_live_hr(&cli, &key, *seconds, *raw).await,
         Command::Accel { seconds } => cmd_accel(&cli, &key, *seconds).await,
@@ -625,12 +645,57 @@ async fn cmd_factory_reset(cli: &Cli, key: &Option<[u8; 16]>, yes: bool) -> Resu
     Ok(())
 }
 
-async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<()> {
+/// Whether a failed sync attempt is worth a fresh connection: true when the
+/// underlying cause is a transient `oura_link` error (ring out of range, link lost,
+/// stalled BLE call). A wrong key or a storage failure is not.
+fn is_transient_sync_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<oura_link::Error>())
+        .is_some_and(oura_link::Error::is_transient)
+}
+
+async fn cmd_sync(
+    cli: &Cli,
+    key: &Option<[u8; 16]>,
+    sync_time: bool,
+    policy: &oura_link::RetryPolicy,
+) -> Result<()> {
     let key = key
         .as_ref()
         .ok_or_else(|| anyhow!("sync requires --key-file (history events are auth-gated)"))?;
+    oura_link::retry(
+        policy,
+        is_transient_sync_error,
+        |notice| {
+            eprintln!(
+                "attempt {}/{} failed: {:#}; retrying in {}s (progress so far is saved)",
+                notice.attempt,
+                notice.max_attempts,
+                notice.error,
+                notice.wait.as_secs()
+            )
+        },
+        |_| sync_once(cli, key, sync_time),
+    )
+    .await
+}
 
+/// One connection: connect, sync, and always disconnect (bounded), so a retry
+/// starts from a closed link.
+async fn sync_once(cli: &Cli, key: &[u8; 16], sync_time: bool) -> Result<()> {
     let client = connect(cli).await?;
+    let result = sync_session(cli, &client, key, sync_time).await;
+    let _ = client.transport().disconnect().await;
+    result
+}
+
+async fn sync_session(
+    cli: &Cli,
+    client: &OuraClient<BleTransport>,
+    key: &[u8; 16],
+    sync_time: bool,
+) -> Result<()> {
     client.authenticate(key).await.context("authenticating")?;
     client
         .setup_app_stream()
@@ -738,8 +803,6 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
         Ok(_) => {}
         Err(e) => eprintln!("warning: phone anchor not saved ({e})"),
     }
-
-    let _ = client.transport().disconnect().await;
     Ok(())
 }
 
@@ -1254,6 +1317,19 @@ async fn cmd_events(cli: &Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_retries_link_failures_through_anyhow_context() {
+        let lost = anyhow::Error::new(oura_link::Error::LinkLost("no summary".into()))
+            .context("draining history");
+        assert!(is_transient_sync_error(&lost));
+        let absent = anyhow::Error::new(oura_link::Error::DeviceNotFound).context("connecting to ring");
+        assert!(is_transient_sync_error(&absent));
+        let bad_key = anyhow::Error::new(oura_link::Error::Auth("rejected".into()))
+            .context("authenticating");
+        assert!(!is_transient_sync_error(&bad_key));
+        assert!(!is_transient_sync_error(&anyhow!("storing event during sync")));
+    }
 
     #[test]
     fn generate_key_uses_os_csprng() {

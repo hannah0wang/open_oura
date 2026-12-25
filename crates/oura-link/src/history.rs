@@ -146,7 +146,7 @@ pub(crate) fn decode_batch(packets: &[Packet]) -> Result<HistoryBatch> {
     }
 
     let Some(bytes_left) = bytes_left else {
-        return Err(Error::Protocol(format!(
+        return Err(Error::LinkLost(format!(
             "event batch ended without a summary packet ({} packet(s) received)",
             packets.len()
         )));

@@ -18,6 +18,11 @@ pub enum Error {
         operation: &'static str,
         seconds: u64,
     },
+    /// The link died partway through a response: a history batch ended without the
+    /// ring's summary packet. Progress up to the last committed batch is kept, so a
+    /// reconnect resumes rather than restarts.
+    #[error("BLE link lost: {0}")]
+    LinkLost(String),
     #[error("characteristic not found: {0}")]
     CharacteristicNotFound(String),
     #[error("authentication failed: {0}")]
@@ -46,6 +51,17 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Whether a fresh connection is likely to succeed where this attempt failed:
+    /// the ring was out of range, the link dropped, or an OS BLE call failed or
+    /// stalled. Auth failures, protocol errors and I/O (storage) errors are not
+    /// transient: retrying them repeats the same failure.
+    pub fn is_transient(&self) -> bool {
+        self.is_retryable()
+            || matches!(self, Error::DeviceNotFound | Error::LinkLost(_) | Error::Ble(_))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +73,17 @@ mod tests {
         assert!(Error::Timeout { operation: "a GATT write", seconds: 10 }.is_retryable());
         assert!(!Error::DeviceNotFound.is_retryable());
         assert!(!Error::Auth("bad key".into()).is_retryable());
+    }
+
+    #[test]
+    fn transient_errors() {
+        assert!(Error::DeviceNotFound.is_transient());
+        assert!(Error::LinkLost("no summary".into()).is_transient());
+        assert!(Error::Ble("not connected".into()).is_transient());
+        assert!(Error::Timeout { operation: "a GATT write", seconds: 10 }.is_transient());
+        assert!(!Error::Auth("bad key".into()).is_transient());
+        assert!(!Error::Protocol("batch callback failed".into()).is_transient());
+        assert!(!Error::Io(std::io::Error::other("disk full")).is_transient());
     }
 }
 
