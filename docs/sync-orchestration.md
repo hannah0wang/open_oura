@@ -108,9 +108,12 @@ behavior:
 - **Live tail.** The same ring can also keep writing a few *new* events on every
   pass (7 per pass at bytes_left=0), so an empty pass never comes even with
   replays filtered (still looping, 2026-09-28). After bytes_left=0, the drain
-  accepts at most `MAX_TAIL_PASSES` (3) small batches (< 32 events) and then
-  stops. Nothing is lost: the cursor is persisted and the next sync resumes.
-  A real backlog arrives in full batches and is not affected.
+  accepts at most `MAX_TAIL_PASSES` (3) tail batches and then stops. A tail
+  batch is small (< 32 events), or holds only the ring's own log
+  (`debug_event` / `debug_data`, e.g. the `check_sleep` lines it writes on
+  every `GetEvent`, issue #22) without filling the request. Nothing is lost:
+  the cursor is persisted and the next sync resumes. A real backlog arrives in
+  full batches and is not affected, even when it is all debug rows.
 - **Batch size.** The app requests `max_events = 65535` — effectively the whole
   backlog as one batch. Since the cursor can only be checkpointed at batch
   boundaries, one giant batch means a dropped link forfeits all progress and
