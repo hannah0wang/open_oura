@@ -27,6 +27,10 @@ windows = { version = "0.61", optional = true, features = [
     "Foundation",
 ] }
 
+[dev-dependencies]
+# Paused virtual time, so deadline tests run instantly.
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
