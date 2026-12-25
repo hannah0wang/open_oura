@@ -109,6 +109,30 @@ const MAX_TAIL_PASSES: u32 = 3;
 /// A batch this small after bytes_left=0 is the ring's live tail, not a backlog
 /// (a real backlog comes back in full 255-event legacy batches).
 const TAIL_BATCH_EVENTS: usize = 32;
+/// Events requested per legacy `GetEvent` batch (the protocol's `u8` maximum).
+const LEGACY_BATCH_MAX_EVENTS: u8 = 255;
+
+/// The ring's own diagnostic log: `debug_event` (0x43, ASCII lines such as
+/// `check_sleep`) and `debug_data` (0x61, binary statistics). Neither carries
+/// health data.
+fn is_ring_log(event: &RingEvent) -> bool {
+    matches!(event.tag, 0x43 | 0x61)
+}
+
+/// Whether a batch that moved the cursor is the ring's live tail rather than
+/// backlog: the ring says nothing is left, and either the batch is small, or it
+/// holds only the ring's own log and did not fill the request.
+///
+/// The second case is issue #22: a Gen 3 Horizon (fw 3.4.3) runs `check_sleep`
+/// on every `GetEvent` past its newest event and logs it as fresh `debug_event`
+/// / `debug_data` rows, so a pass never comes back empty. A batch that fills the
+/// request means the ring capped it and has more to give, so it never counts.
+fn is_tail_batch(events: &[RingEvent], received: usize, requested: usize, bytes_left: u32) -> bool {
+    if bytes_left != 0 || events.is_empty() {
+        return false;
+    }
+    events.len() < TAIL_BATCH_EVENTS || (received < requested && events.iter().all(is_ring_log))
+}
 /// A feature's reported status (`0x2f` ext `0x21`): mode/status/state/subscription.
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureStatus {
@@ -549,7 +573,7 @@ impl<T: Transport> OuraClient<T> {
                     use_extended = false;
                     packets.extend(
                         self.request_batch(
-                            &protocol::req_get_event(start, 255, -1),
+                            &protocol::req_get_event(start, LEGACY_BATCH_MAX_EVENTS, -1),
                             batch_terminal,
                         )
                         .await?,
@@ -559,7 +583,7 @@ impl<T: Transport> OuraClient<T> {
                 }
             } else {
                 packets.extend(
-                    self.request_batch(&protocol::req_get_event(start, 255, -1), batch_terminal)
+                    self.request_batch(&protocol::req_get_event(start, LEGACY_BATCH_MAX_EVENTS, -1), batch_terminal)
                         .await?,
                 );
             }
@@ -570,6 +594,14 @@ impl<T: Transport> OuraClient<T> {
                      reconnect and sync again to resume"
                 ))
             })?;
+            // Count before validation, which drops replays: whether the ring filled
+            // the request is what says it had more to give.
+            let received = batch.events.len();
+            let requested = if use_extended {
+                usize::from(EXT_BATCH_MAX_EVENTS)
+            } else {
+                usize::from(LEGACY_BATCH_MAX_EVENTS)
+            };
             let batch = validate_batch(batch, start);
             for ev in &batch.events {
                 if !on_event(ev) {
@@ -596,7 +628,7 @@ impl<T: Transport> OuraClient<T> {
             let bytes_left = batch.bytes_left;
             flush_next = bytes_left == 0;
             let progressed = batch.progressed(start);
-            let tail = progressed && bytes_left == 0 && batch.events.len() < TAIL_BATCH_EVENTS;
+            let tail = progressed && is_tail_batch(&batch.events, received, requested, bytes_left);
             if tail {
                 tracing::debug!(
                     cursor = start,
@@ -1385,6 +1417,114 @@ mod tests {
         let outcome = client.drain_events(0, |_| true, |_| true).await.unwrap();
         assert_eq!(outcome.events_synced, MAX_TAIL_PASSES);
         assert_eq!(outcome.next_cursor, MAX_TAIL_PASSES + 1);
+    }
+
+    /// One legacy history-event packet: `tag | len | timestamp:u32 LE | body`.
+    fn event_hex(tag: u8, timestamp: u32, body: &[u8]) -> String {
+        let mut packet = vec![tag, (4 + body.len()) as u8];
+        packet.extend_from_slice(&timestamp.to_le_bytes());
+        packet.extend_from_slice(body);
+        hex::encode(packet)
+    }
+
+    /// The legacy `GetEvent` request for `cursor`, as `drain_events` sends it.
+    fn get_event_hex(cursor: u32) -> String {
+        hex::encode(protocol::req_get_event(cursor, LEGACY_BATCH_MAX_EVENTS, -1))
+    }
+
+    /// Legacy summary packet (0x11) with bytes_left = 0.
+    const LEGACY_SUMMARY_DRAINED: &str = "1106000000000000";
+
+    /// Legacy mock (the ring rejects ExtGetEvent, as Horizon 3.4.3 does) whose
+    /// batch at each cursor holds `events(cursor)` and then a drained summary.
+    fn legacy_mock(batches: &[(u32, Vec<String>)]) -> MockTransport {
+        let mock = MockTransport::new();
+        mock.on("280100", &["290100"]);
+        mock.on("2f0c410000000000000000000010", &["2f020041"]);
+        for (cursor, events) in batches {
+            // Several frames per notification, as a ring packs them: the mock's
+            // broadcast channel holds 64, so one event each would overflow a full batch.
+            let mut notifications: Vec<String> = events.chunks(16).map(|c| c.concat()).collect();
+            notifications.push(LEGACY_SUMMARY_DRAINED.to_string());
+            let notifications: Vec<&str> = notifications.iter().map(String::as_str).collect();
+            mock.on(&get_event_hex(*cursor), &notifications);
+        }
+        mock
+    }
+
+    /// `count` consecutive ring-log events from `first` on: debug_data and
+    /// `check_sleep` debug_event lines, as the Gen 3 in issue #22 writes them.
+    fn ring_log(first: u32, count: u32) -> Vec<String> {
+        (first..first + count)
+            .map(|ts| {
+                if ts % 2 == 0 {
+                    event_hex(0x61, ts, &hex::decode("1a18007300000000000000cb").unwrap())
+                } else {
+                    event_hex(0x43, ts, b"check_sleep")
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn legacy_drain_stops_when_the_ring_keeps_logging_check_sleep() {
+        // Issue #22 (Gen 3 Horizon, fw 3.4.3): past its newest event the ring logs
+        // a fresh check_sleep on every GetEvent. When that log is 32 events or more
+        // per pass the small-batch rule never fires, and the drain used to run until
+        // stopped by hand. A log-only pass that does not fill the request is a tail.
+        let mock = legacy_mock(&[
+            (0, ring_log(1, 40)),
+            (41, ring_log(41, 40)),
+            (81, ring_log(81, 40)),
+            (121, ring_log(121, 40)),
+            (161, ring_log(161, 40)),
+        ]);
+        let client = OuraClient::new(mock).with_quiet(Duration::from_millis(20));
+        let outcome = client.drain_events(0, |_| true, |_| true).await.unwrap();
+        assert_eq!(outcome.events_synced, 40 * MAX_TAIL_PASSES);
+        assert_eq!(outcome.next_cursor, 1 + 40 * MAX_TAIL_PASSES);
+    }
+
+    #[tokio::test]
+    async fn legacy_drain_keeps_reading_full_log_only_batches() {
+        // A docked ring can hold a backlog that is all debug rows. A batch that fills
+        // the request means the ring capped it and has more, so it is never a tail,
+        // whatever it contains.
+        let full = u32::from(LEGACY_BATCH_MAX_EVENTS);
+        let mut batches: Vec<(u32, Vec<String>)> = (0..4)
+            .map(|i| {
+                let first = 1 + i * full;
+                let cursor = if i == 0 { 0 } else { first };
+                (cursor, ring_log(first, full))
+            })
+            .collect();
+        batches.push((1 + 4 * full, Vec::new()));
+        let client = OuraClient::new(legacy_mock(&batches)).with_quiet(Duration::from_millis(20));
+        let outcome = client.drain_events(0, |_| true, |_| true).await.unwrap();
+        assert_eq!(outcome.events_synced, 4 * full);
+        assert_eq!(outcome.next_cursor, 1 + 4 * full);
+    }
+
+    #[tokio::test]
+    async fn legacy_drain_keeps_reading_health_data_after_bytes_left_zero() {
+        // A medium batch at bytes_left=0 that carries health data (here a temp_event
+        // among the log lines) is not a tail: the drain reads on until a pass is empty.
+        let batch = |first: u32| {
+            let mut events = ring_log(first, 39);
+            events.push(event_hex(0x46, first + 39, &[0x10, 0x0d]));
+            events
+        };
+        let client = OuraClient::new(legacy_mock(&[
+            (0, batch(1)),
+            (41, batch(41)),
+            (81, batch(81)),
+            (121, batch(121)),
+            (161, Vec::new()),
+        ]))
+        .with_quiet(Duration::from_millis(20));
+        let outcome = client.drain_events(0, |_| true, |_| true).await.unwrap();
+        assert_eq!(outcome.events_synced, 160);
+        assert_eq!(outcome.next_cursor, 161);
     }
 
     #[tokio::test]
