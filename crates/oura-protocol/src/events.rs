@@ -208,15 +208,31 @@ fn decode_ring_start(body: &[u8]) -> Option<serde_json::Value> {
     }))
 }
 
+/// `time_sync` (tag `0x42`): the `SyncTime` payload the ring logs,
+/// `<unix seconds: u64 LE> <timezone: i8 half hours>`, which `protocol::req_sync_time`
+/// sends. `unix_time` is the low four bytes; `timezone_s` is the zone in seconds,
+/// emitted when the high four bytes are zero (true until 2106), so a row with
+/// other content is never given a zone.
+///
+/// Older senders (the official app, and `sync_time_app` before the exact form)
+/// put a counter token in the low byte, so `unix_time` on those rows is off by up
+/// to 255 s (Th0rgal/open_oura#43). That form cannot be told apart from these
+/// bytes alone: at UTC-5 the zone byte is `0xf6`, the same as the counter form's
+/// last byte. So no correction is applied here; it would shift correct rows.
 fn decode_time_sync(body: &[u8]) -> Option<serde_json::Value> {
     if body.len() < 4 {
         return None;
     }
     let unix = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
     if body.get(4..) == Some(b"phone") {
-        Some(serde_json::json!({ "unix_time": unix, "source": "phone" }))
-    } else {
-        Some(serde_json::json!({ "unix_time": unix }))
+        return Some(serde_json::json!({ "unix_time": unix, "source": "phone" }));
+    }
+    match body {
+        [_, _, _, _, 0, 0, 0, 0, zone, ..] => {
+            let timezone_s = i64::from(*zone as i8) * 1800;
+            Some(serde_json::json!({ "unix_time": unix, "timezone_s": timezone_s }))
+        }
+        _ => Some(serde_json::json!({ "unix_time": unix })),
     }
 }
 
@@ -1630,7 +1646,42 @@ mod tests {
         // Captured time_sync body: u32 LE unix time then timezone bytes.
         let v = decode_time_sync(&hex::decode("4fd2376a0000000000").unwrap()).unwrap();
         assert_eq!(v["unix_time"].as_u64().unwrap(), 1_782_043_215);
+        assert_eq!(v["timezone_s"].as_i64(), Some(0));
         assert!(v.get("source").is_none());
+    }
+
+    #[test]
+    fn decodes_time_sync_zone_from_the_sent_packet() {
+        // Exactly what req_sync_time sends, minus the `12 09` header.
+        let at = |unix: u64, zone: i8| {
+            let request = crate::protocol::req_sync_time(unix, zone);
+            decode_time_sync(&request[2..]).unwrap()
+        };
+        let v = at(1_700_000_042, 2);
+        assert_eq!(v["unix_time"].as_u64(), Some(1_700_000_042));
+        assert_eq!(v["timezone_s"].as_i64(), Some(3600));
+        let v = at(1_700_000_042, -7);
+        assert_eq!(v["timezone_s"].as_i64(), Some(-12_600), "UTC-3:30");
+    }
+
+    #[test]
+    fn exact_time_sync_at_utc_minus_5_is_not_mistaken_for_the_counter_form() {
+        // At UTC-5 the zone byte is 0xf6, the same as the old counter form's last
+        // byte. The exact time must come through unchanged, not "corrected".
+        let request = crate::protocol::req_sync_time(1_700_000_042, -10);
+        assert_eq!(hex::encode(&request[2..]), "2af1536500000000f6");
+        let v = decode_time_sync(&request[2..]).unwrap();
+        assert_eq!(v["unix_time"].as_u64(), Some(1_700_000_042));
+        assert_eq!(v["timezone_s"].as_i64(), Some(-18_000));
+    }
+
+    #[test]
+    fn short_or_unexpected_time_sync_bodies_get_no_zone() {
+        let v = decode_time_sync(&1_700_000_000u32.to_le_bytes()).unwrap();
+        assert_eq!(v["unix_time"].as_u64(), Some(1_700_000_000));
+        assert!(v.get("timezone_s").is_none());
+        let v = decode_time_sync(&hex::decode("00f15365010000000a").unwrap()).unwrap();
+        assert!(v.get("timezone_s").is_none(), "high bytes are not zero");
     }
 
     #[test]
