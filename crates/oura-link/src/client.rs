@@ -588,11 +588,11 @@ impl<T: Transport> OuraClient<T> {
                 );
             }
 
-            let batch = decode_batch(&packets).map_err(|e| {
-                Error::Protocol(format!(
-                    "{e} — BLE link lost mid-batch? cursor {start} is checkpointed; \
-                     reconnect and sync again to resume"
-                ))
+            let batch = decode_batch(&packets).map_err(|e| match e {
+                Error::LinkLost(why) => Error::LinkLost(format!(
+                    "{why}; cursor {start} is checkpointed, reconnect and sync again to resume"
+                )),
+                other => Error::Protocol(format!("{other} (cursor {start} is checkpointed)")),
             })?;
             // Count before validation, which drops replays: whether the ring filled
             // the request is what says it had more to give.

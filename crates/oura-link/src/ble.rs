@@ -11,7 +11,7 @@ use futures::StreamExt;
 use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
-use crate::transport::Transport;
+use crate::transport::{with_deadline, Transport, DISCONNECT_TIMEOUT, WRITE_TIMEOUT};
 use oura_protocol::protocol;
 
 /// Upper bound on the BLE connect + service-discovery + subscribe phase. CoreBluetooth
@@ -356,19 +356,29 @@ impl BleTransport {
     }
 
     /// Disconnect from the ring.
+    /// Disconnect from the ring. Bounded by [`DISCONNECT_TIMEOUT`]: on a link that
+    /// already dropped, the OS may never confirm the teardown.
     pub async fn disconnect(&self) -> Result<()> {
-        self.peripheral.disconnect().await?;
-        Ok(())
+        with_deadline("the BLE disconnect", DISCONNECT_TIMEOUT, async {
+            self.peripheral.disconnect().await?;
+            Ok(())
+        })
+        .await
     }
 }
 
 #[async_trait::async_trait]
 impl Transport for BleTransport {
+    /// Write with response, bounded by [`WRITE_TIMEOUT`]. Every caller goes through
+    /// here, including the live-mode writes that bypass `transact_until`.
     async fn write(&self, data: &[u8]) -> Result<()> {
-        self.peripheral
-            .write(&self.write_char, data, WriteType::WithResponse)
-            .await?;
-        Ok(())
+        with_deadline("a GATT write", WRITE_TIMEOUT, async {
+            self.peripheral
+                .write(&self.write_char, data, WriteType::WithResponse)
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {

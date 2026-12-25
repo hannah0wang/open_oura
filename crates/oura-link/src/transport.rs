@@ -10,7 +10,31 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+/// Deadline for one GATT write. A healthy write-with-response completes in tens of
+/// milliseconds; when the link drops silently (ring out of range), CoreBluetooth and
+/// btleplug never answer, and without a bound the caller hangs forever
+/// (Th0rgal/open_oura#40). Ten seconds matches the iOS client's write deadline.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for tearing down the BLE connection.
+pub const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Await `fut`, or fail with [`Error::Timeout`] naming `operation` once `limit`
+/// passes. Dropping the pending future abandons the operation.
+pub async fn with_deadline<T, F>(operation: &'static str, limit: Duration, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(limit, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Timeout {
+            operation,
+            seconds: limit.as_secs(),
+        }),
+    }
+}
 
 /// Timing lines from `transact_until`, drained by the host app into its diagnostics log.
 static DIAG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -70,7 +94,10 @@ where
     while rx.try_recv().is_ok() {}
 
     let began = std::time::Instant::now();
-    transport.write(request).await?;
+    // Bounded here as well as in the BLE transport, so a transport implemented
+    // elsewhere (CoreBluetooth or BluetoothGatt over FFI, the simulator) cannot
+    // hang a request either.
+    with_deadline("a GATT write", WRITE_TIMEOUT, transport.write(request)).await?;
     let written_ms = began.elapsed().as_millis();
 
     let mut frames = Vec::new();
@@ -157,5 +184,70 @@ pub(crate) mod mock {
         fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
             self.tx.subscribe()
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    /// A link that dropped silently: writes never complete, nothing ever arrives.
+    struct DeadLink {
+        tx: broadcast::Sender<Vec<u8>>,
+    }
+
+    #[async_trait]
+    impl Transport for DeadLink {
+        async fn write(&self, _data: &[u8]) -> Result<()> {
+            std::future::pending().await
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
+            self.tx.subscribe()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_never_completes_times_out() {
+        let link = DeadLink {
+            tx: broadcast::channel(4).0,
+        };
+        let began = tokio::time::Instant::now();
+        let error = transact(&link, &[0x08, 0x03], Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Timeout { operation: "a GATT write", seconds: 10 }),
+            "{error:?}"
+        );
+        assert!(error.is_retryable());
+        assert_eq!(began.elapsed(), WRITE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_deadline_passes_through_a_result_in_time() {
+        let value = with_deadline("x", Duration::from_secs(1), async { Ok(7) })
+            .await
+            .unwrap();
+        assert_eq!(value, 7);
+        let error = with_deadline("x", Duration::from_secs(1), async {
+            Err::<(), _>(Error::Auth("bad key".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Auth(_)), "inner errors are not timeouts");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_disconnect_style_future_times_out() {
+        let error = with_deadline("the BLE disconnect", DISCONNECT_TIMEOUT, async {
+            std::future::pending::<Result<()>>().await
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Timeout { operation: "the BLE disconnect", seconds: 5 }
+        ));
     }
 }

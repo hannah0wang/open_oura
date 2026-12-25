@@ -74,6 +74,10 @@ oura --key-file key.hex features --enable-hr --enable-spo2
 # Drain history events into SQLite (incremental). Aligns the ring clock first so the
 # history can be dated (--no-sync-time to skip) and asks the ring to postprocess sleep.
 oura --name "Oura Ring Gen3" --key-file key.hex --db oura.db sync
+# A failed attempt (ring out of range, link lost mid-batch, a stalled BLE write)
+# reconnects and resumes from the last committed batch: 5 attempts, 5 s -> 40 s
+# apart, 30 min overall. A wrong key or a storage error fails at once.
+oura --key-file key.hex --db oura.db sync --attempts 5 --deadline-mins 30
 
 # Latest cached HR / SpO2 values (ring must be worn)
 oura --key-file key.hex latest

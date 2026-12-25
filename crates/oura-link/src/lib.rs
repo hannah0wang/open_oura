@@ -12,9 +12,11 @@ pub mod error;
 mod history;
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod supervisor;
 pub mod transport;
 #[cfg(all(windows, feature = "ble"))]
 mod windows_bond;
 
 pub use client::{CaptureFeature, ExerciseStart, OuraClient};
 pub use error::{Error, Result};
+pub use supervisor::{retry, RetryNotice, RetryPolicy};

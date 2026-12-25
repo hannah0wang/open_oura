@@ -11,6 +11,18 @@ pub enum Error {
     DeviceNotFound,
     #[error("timed out connecting to the ring (is it still linked to a phone? take it off/on the charger and retry)")]
     ConnectTimeout,
+    /// A single BLE operation (a GATT write, a disconnect) got no answer in time:
+    /// the link most likely dropped without the OS noticing.
+    #[error("timed out after {seconds}s waiting for {operation} (BLE link lost?)")]
+    Timeout {
+        operation: &'static str,
+        seconds: u64,
+    },
+    /// The link died partway through a response: a history batch ended without the
+    /// ring's summary packet. Progress up to the last committed batch is kept, so a
+    /// reconnect resumes rather than restarts.
+    #[error("BLE link lost: {0}")]
+    LinkLost(String),
     #[error("characteristic not found: {0}")]
     CharacteristicNotFound(String),
     #[error("authentication failed: {0}")]
@@ -32,7 +44,21 @@ impl Error {
     /// Whether this error represents a connection or service discovery condition
     /// that is potentially retryable.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Error::ConnectTimeout | Error::CharacteristicNotFound(_))
+        matches!(
+            self,
+            Error::ConnectTimeout | Error::Timeout { .. } | Error::CharacteristicNotFound(_)
+        )
+    }
+}
+
+impl Error {
+    /// Whether a fresh connection is likely to succeed where this attempt failed:
+    /// the ring was out of range, the link dropped, or an OS BLE call failed or
+    /// stalled. Auth failures, protocol errors and I/O (storage) errors are not
+    /// transient: retrying them repeats the same failure.
+    pub fn is_transient(&self) -> bool {
+        self.is_retryable()
+            || matches!(self, Error::DeviceNotFound | Error::LinkLost(_) | Error::Ble(_))
     }
 }
 
@@ -44,8 +70,20 @@ mod tests {
     fn retryable_errors() {
         assert!(Error::ConnectTimeout.is_retryable());
         assert!(Error::CharacteristicNotFound("dummy".into()).is_retryable());
+        assert!(Error::Timeout { operation: "a GATT write", seconds: 10 }.is_retryable());
         assert!(!Error::DeviceNotFound.is_retryable());
         assert!(!Error::Auth("bad key".into()).is_retryable());
+    }
+
+    #[test]
+    fn transient_errors() {
+        assert!(Error::DeviceNotFound.is_transient());
+        assert!(Error::LinkLost("no summary".into()).is_transient());
+        assert!(Error::Ble("not connected".into()).is_transient());
+        assert!(Error::Timeout { operation: "a GATT write", seconds: 10 }.is_transient());
+        assert!(!Error::Auth("bad key".into()).is_transient());
+        assert!(!Error::Protocol("batch callback failed".into()).is_transient());
+        assert!(!Error::Io(std::io::Error::other("disk full")).is_transient());
     }
 }
 
