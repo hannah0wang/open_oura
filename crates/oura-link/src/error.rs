@@ -23,6 +23,12 @@ pub enum Error {
     /// reconnect resumes rather than restarts.
     #[error("BLE link lost: {0}")]
     LinkLost(String),
+    /// The ring refused the history request for the saved cursor (extended result
+    /// code `0xff`). Ring 5 answers this way when the cursor is past its retained
+    /// history, e.g. after the ring rebooted and its counter restarted lower. The
+    /// text keeps the substring open_health matches on.
+    #[error("extended history request failed with result code 0xff (the ring rejected the sync cursor)")]
+    CursorRejected,
     #[error("characteristic not found: {0}")]
     CharacteristicNotFound(String),
     #[error("authentication failed: {0}")]

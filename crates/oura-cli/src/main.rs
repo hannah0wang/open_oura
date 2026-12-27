@@ -875,6 +875,85 @@ async fn sync_once(cli: &Cli, key: &[u8; 16], sync_time: bool) -> Result<()> {
     result
 }
 
+/// Drain history from `cursor` into `store`, committing each batch with its cursor
+/// in one transaction. Returns the drain outcome and the number of new rows.
+async fn drain_into_store<T: oura_link::transport::Transport>(
+    client: &OuraClient<T>,
+    store: &Store,
+    serial: &str,
+    cursor: u32,
+) -> Result<(oura_link::client::SyncOutcome, u32)> {
+    let inserted = std::cell::Cell::new(0u32);
+    // Capture any DB error so a failure surfaces loudly instead of being
+    // swallowed — and so the cursor is never advanced past events we failed to
+    // store (which would drop them permanently on the next sync).
+    let db_err = std::cell::RefCell::new(None);
+    // Track whether any batch cursor was actually persisted, so the error message
+    // below is accurate even when earlier batches already advanced the cursor.
+    let cursor_advanced = std::cell::Cell::new(false);
+    // Events are buffered per batch and committed with the cursor in ONE
+    // transaction. Inserting row-by-row in autocommit under WAL +
+    // synchronous=FULL costs an fsync per event; on slow storage (SD card,
+    // network or encrypted home) that is hundreds of ms each, which turned a
+    // 255-event legacy batch into minutes.
+    let pending = std::cell::RefCell::new(Vec::new());
+    let batch_started = std::cell::Cell::new(std::time::Instant::now());
+    let outcome = client
+        .drain_events(
+            cursor,
+            |ev| {
+                pending.borrow_mut().push(ev.clone());
+                true
+            },
+            |p| {
+                let link = batch_started.get().elapsed();
+                let db_started = std::time::Instant::now();
+                let events = std::mem::take(&mut *pending.borrow_mut());
+                match store.commit_batch(serial, &events, p.next_cursor) {
+                    Ok(n) => {
+                        inserted.set(inserted.get() + n);
+                        cursor_advanced.set(true);
+                    }
+                    Err(e) => {
+                        *db_err.borrow_mut() = Some(e);
+                        return false;
+                    }
+                }
+                let db = db_started.elapsed();
+                // Per-batch timing split: tells a slow BLE link apart from slow
+                // storage at a glance when someone reports a slow sync.
+                println!(
+                    "  … {} events so far, ~{:.1} KB left on ring ({} in batch: link {:.1}s, db {:.2}s)",
+                    p.events_synced,
+                    p.bytes_left as f64 / 1024.0,
+                    events.len(),
+                    link.as_secs_f64(),
+                    db.as_secs_f64(),
+                );
+                batch_started.set(std::time::Instant::now());
+                true
+            },
+        )
+        .await;
+    let inserted = inserted.get();
+    if let Some(e) = db_err.into_inner() {
+        let ctx = if cursor_advanced.get() {
+            "storing event during sync (cursor advanced through earlier batches)"
+        } else {
+            "storing event during sync (cursor not advanced)"
+        };
+        return Err(e).context(ctx);
+    }
+    Ok((outcome?, inserted))
+}
+
+/// Whether a sync failed because the ring refused the saved cursor.
+fn is_cursor_rejected(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref::<oura_link::Error>(), Some(oura_link::Error::CursorRejected)))
+}
+
 async fn sync_session(
     cli: &Cli,
     client: &OuraClient<Link>,
@@ -924,68 +1003,43 @@ async fn sync_session(
     let cursor = store.cursor(&serial)?;
     println!("Syncing events for {serial} from cursor {cursor} ...");
 
-    let inserted = std::cell::Cell::new(0u32);
-    // Capture any DB error so a failure surfaces loudly instead of being
-    // swallowed — and so the cursor is never advanced past events we failed to
-    // store (which would drop them permanently on the next sync).
-    let db_err = std::cell::RefCell::new(None);
-    // Track whether any batch cursor was actually persisted, so the error message
-    // below is accurate even when earlier batches already advanced the cursor.
-    let cursor_advanced = std::cell::Cell::new(false);
-    // Events are buffered per batch and committed with the cursor in ONE
-    // transaction. Inserting row-by-row in autocommit under WAL +
-    // synchronous=FULL costs an fsync per event; on slow storage (SD card,
-    // network or encrypted home) that is hundreds of ms each, which turned a
-    // 255-event legacy batch into minutes.
-    let pending = std::cell::RefCell::new(Vec::new());
-    let batch_started = std::cell::Cell::new(std::time::Instant::now());
-    let outcome = client
-        .drain_events(
-            cursor,
-            |ev| {
-                pending.borrow_mut().push(ev.clone());
-                true
-            },
-            |p| {
-                let link = batch_started.get().elapsed();
-                let db_started = std::time::Instant::now();
-                let events = std::mem::take(&mut *pending.borrow_mut());
-                match store.commit_batch(&serial, &events, p.next_cursor) {
-                    Ok(n) => {
-                        inserted.set(inserted.get() + n);
-                        cursor_advanced.set(true);
-                    }
-                    Err(e) => {
-                        *db_err.borrow_mut() = Some(e);
-                        return false;
-                    }
-                }
-                let db = db_started.elapsed();
-                // Per-batch timing split: tells a slow BLE link apart from slow
-                // storage at a glance when someone reports a slow sync.
-                println!(
-                    "  … {} events so far, ~{:.1} KB left on ring ({} in batch: link {:.1}s, db {:.2}s)",
-                    p.events_synced,
-                    p.bytes_left as f64 / 1024.0,
-                    events.len(),
-                    link.as_secs_f64(),
-                    db.as_secs_f64(),
-                );
-                batch_started.set(std::time::Instant::now());
-                true
-            },
-        )
-        .await;
-    let inserted = inserted.get();
-    if let Some(e) = db_err.into_inner() {
-        let ctx = if cursor_advanced.get() {
-            "storing event during sync (cursor advanced through earlier batches)"
-        } else {
-            "storing event during sync (cursor not advanced)"
-        };
-        return Err(e).context(ctx);
+    let mut rebased = false;
+    let (mut outcome, mut inserted) = match drain_into_store(client, &store, &serial, cursor).await {
+        Ok(result) => result,
+        // Ring 5 refuses a cursor past its retained history (result code 0xff), e.g.
+        // after a reboot restarted its counter lower. Checkpoint 0 first, so a link
+        // drop during the recovery drain resumes it instead of the stale cursor.
+        Err(e) if cursor > 0 && is_cursor_rejected(&e) => {
+            eprintln!(
+                "warning: the ring rejected sync cursor {cursor} (its counter likely restarted \
+                 after a reboot); re-syncing from 0. Rows already stored are skipped."
+            );
+            store.set_cursor(&serial, 0)?;
+            rebased = true;
+            drain_into_store(client, &store, &serial, 0).await?
+        }
+        Err(e) => return Err(e),
+    };
+    // An empty pass is normally fine, but it is also what a ring whose counter
+    // restarted below the saved cursor returns. Check that the ring still holds the
+    // event just before the cursor; if not, re-sync from 0.
+    if outcome.events_synced == 0 && cursor > 0 && !rebased {
+        let present = client
+            .cursor_marker_present(cursor)
+            .await
+            .context("checking the sync cursor against the ring")?;
+        if !present {
+            eprintln!(
+                "warning: ring counter reset detected: the ring no longer has the event before \
+                 saved cursor {cursor} (reboot or flat battery?); re-syncing from 0. Rows \
+                 already stored are skipped."
+            );
+            store.set_cursor(&serial, 0)?;
+            let (again, more) = drain_into_store(client, &store, &serial, 0).await?;
+            outcome = again;
+            inserted += more;
+        }
     }
-    let outcome = outcome?;
 
     store.set_cursor(&serial, outcome.next_cursor)?;
     println!(
@@ -1514,6 +1568,15 @@ async fn cmd_events(cli: &Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognises_a_rejected_cursor_through_anyhow_context() {
+        let rejected = anyhow::Error::new(oura_link::Error::CursorRejected).context("draining history");
+        assert!(is_cursor_rejected(&rejected));
+        assert!(!is_transient_sync_error(&rejected), "handled by the rebase, not by a retry");
+        let other = anyhow::Error::new(oura_link::Error::Protocol("result code 0x02".into()));
+        assert!(!is_cursor_rejected(&other));
+    }
 
     #[test]
     fn sync_retries_link_failures_through_anyhow_context() {

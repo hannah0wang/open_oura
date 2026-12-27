@@ -592,6 +592,7 @@ impl<T: Transport> OuraClient<T> {
                 Error::LinkLost(why) => Error::LinkLost(format!(
                     "{why}; cursor {start} is checkpointed, reconnect and sync again to resume"
                 )),
+                Error::CursorRejected => Error::CursorRejected,
                 other => Error::Protocol(format!("{other} (cursor {start} is checkpointed)")),
             })?;
             // Count before validation, which drops replays: whether the ring filled
@@ -699,6 +700,23 @@ impl<T: Transport> OuraClient<T> {
             events_synced: total,
             next_cursor: start,
         })
+    }
+
+    /// Whether the ring still holds the event just before `cursor`. A healthy saved
+    /// cursor is one past the newest event already stored (the drain sets it to
+    /// `max timestamp + 1`), so the ring returns that event when asked from
+    /// `cursor - 1`. When it does not, the ring's counter restarted below the cursor
+    /// (a reboot, e.g. a flat battery) or the cursor is otherwise stale, and only a
+    /// drain from 0 reaches the new history. Run this after a drain that returned
+    /// no events; the probe's events are not passed on, so nothing is stored.
+    ///
+    /// The same check open_health's mobile sync (`oura-core`) runs.
+    pub async fn cursor_marker_present(&self, cursor: u32) -> Result<bool> {
+        if cursor == 0 {
+            return Ok(true);
+        }
+        let outcome = self.drain_events(cursor - 1, |_| true, |_| true).await?;
+        Ok(outcome.events_synced > 0 && outcome.next_cursor >= cursor)
     }
 
     // --- live / latest -----------------------------------------------------
@@ -1309,6 +1327,57 @@ mod tests {
             writes,
             ["160102", "1c01bf", "2f03220203", "2f03260202", "2f03220201", "2f03260200"]
         );
+    }
+
+    /// Mock for the marker probe at `cursor`: the ring rejects ExtGetEvent (legacy
+    /// path), answers GetEvent(cursor - 1) with `events`, and has nothing after.
+    fn marker_mock(cursor: u32, events: &[&str]) -> MockTransport {
+        let mock = MockTransport::new();
+        mock.on("280100", &["290100"]);
+        let ext = protocol::req_ext_get_event(u64::from(cursor - 1) * 100, EXT_BATCH_MAX_EVENTS, 0);
+        mock.on(&hex::encode(ext), &["2f020041"]);
+        let mut first: Vec<&str> = events.to_vec();
+        first.push("1106000000000000");
+        mock.on(&hex::encode(protocol::req_get_event(cursor - 1, 255, -1)), &first);
+        mock.on(&hex::encode(protocol::req_get_event(cursor, 255, -1)), &["1106000000000000"]);
+        mock
+    }
+
+    #[tokio::test]
+    async fn cursor_marker_is_present_on_a_healthy_ring() {
+        // Saved cursor 5 = newest stored event at t=4 ds, plus one. The ring still has it.
+        let client = OuraClient::new(marker_mock(5, &["430804000000746573741106"]))
+            .with_quiet(Duration::from_millis(20));
+        assert!(client.cursor_marker_present(5).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cursor_marker_is_absent_after_the_ring_counter_restarted() {
+        // After a reboot the ring's newest event is at t=1 ds, far below cursor 5:
+        // asked from 4 it only replays older events, which the drain drops.
+        let client = OuraClient::new(marker_mock(5, &["430801000000746573741106"]))
+            .with_quiet(Duration::from_millis(20));
+        assert!(!client.cursor_marker_present(5).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cursor_marker_at_zero_needs_no_probe() {
+        let client = OuraClient::new(MockTransport::new()).with_quiet(Duration::from_millis(20));
+        assert!(client.cursor_marker_present(0).await.unwrap());
+        assert!(client.transport().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_cursor_surfaces_as_cursor_rejected() {
+        // Ring 5 answers a stale cursor with ExtGetEvent result code 0xff.
+        let mock = MockTransport::new();
+        mock.on("280100", &["290100"]);
+        let ext = protocol::req_ext_get_event(500, EXT_BATCH_MAX_EVENTS, 0);
+        mock.on(&hex::encode(ext), &["2f0a420000000000000000ff"]);
+        let client = OuraClient::new(mock).with_quiet(Duration::from_millis(20));
+        let error = client.drain_events(5, |_| true, |_| true).await.unwrap_err();
+        assert!(matches!(error, Error::CursorRejected), "{error:?}");
+        assert!(error.to_string().contains("extended history request failed with result code 0xff"));
     }
 
     #[tokio::test]

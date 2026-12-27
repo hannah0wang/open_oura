@@ -151,6 +151,9 @@ pub(crate) fn decode_batch(packets: &[Packet]) -> Result<HistoryBatch> {
             packets.len()
         )));
     };
+    if result_code == Some(0xff) {
+        return Err(Error::CursorRejected);
+    }
     if let Some(code) = result_code.filter(|&code| code != 0) {
         return Err(Error::Protocol(format!(
             "extended history request failed with result code 0x{code:02x}"
@@ -201,6 +204,7 @@ mod tests {
         // request, not a successful empty batch, even though bytes_left is zero.
         let error = decode_batch(&[packet("2f0a420000000000000000ff")]).unwrap_err();
         assert!(error.to_string().contains("result code 0xff"));
+        assert!(matches!(error, Error::CursorRejected));
     }
 
     #[test]
