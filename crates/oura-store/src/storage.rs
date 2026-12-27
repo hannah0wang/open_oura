@@ -20,7 +20,10 @@ use oura_protocol::events::RingEvent;
 /// Version 3 backfills `0x7f` (real steps part 2), `0x73` (EHR trace group),
 /// `feature_session` status names/payloads, and `0x47` regularity.
 /// Version 4 backfills `timezone_s` on `time_sync` (`0x42`) rows.
-pub const DECODER_VERSION: i64 = 4;
+/// Version 5 re-decodes `debug_data` (`0x61`) records with the subtype decoders
+/// (upstream PR #53 used 4, which stores that already ran this fork's version 4
+/// would skip).
+pub const DECODER_VERSION: i64 = 5;
 
 /// Default number of event rows processed per transaction during `redecode`.
 pub const REDECODE_BATCH_SIZE: usize = 1_000;
