@@ -3,6 +3,7 @@
 pub mod error;
 pub mod ring_clock;
 pub mod storage;
+pub mod rows;
 
 pub use error::{Error, Result};
 pub use storage::Store;
