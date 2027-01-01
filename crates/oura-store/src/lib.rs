@@ -6,4 +6,4 @@ pub mod storage;
 pub mod rows;
 
 pub use error::{Error, Result};
-pub use storage::Store;
+pub use storage::{ReadSnapshot, Store};

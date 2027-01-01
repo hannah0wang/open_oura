@@ -167,6 +167,21 @@ pub fn clock_events_relation(conn: &Connection) -> &'static str {
 
 /// Merges two lists that are each sorted by `captured_unix` (fourth field). On equal
 /// capture times every event precedes every anchor, as in `events_with_anchors`.
+/// An open read snapshot (see [`Store::read_snapshot`]). Ends the read transaction when
+/// dropped.
+#[must_use = "the snapshot ends as soon as the guard is dropped"]
+pub struct ReadSnapshot<'a> {
+    store: &'a Store,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        // Only reads ran inside, so rolling back loses nothing. Ignore the error a
+        // connection already outside a transaction would report.
+        let _ = self.store.conn.execute_batch("ROLLBACK");
+    }
+}
+
 /// A row of [`Store::decoded_rows`]: `(id, ring_timestamp, tag, json, captured_unix)`.
 pub type DecodedRow = (i64, i64, u8, String, i64);
 
@@ -276,6 +291,13 @@ impl Store {
 
     /// Commit a complete protocol batch and its cursor together, before ACK/progress.
     pub fn commit_batch(&self, serial: &str, events: &[RingEvent], cursor: u32) -> Result<u32> {
+        if !self.conn.is_autocommit() {
+            return Err(Error::Storage(
+                "cannot commit a sync batch while a read snapshot is open on this store; \
+                 drop the ReadSnapshot first"
+                    .into(),
+            ));
+        }
         let tx = self.conn.unchecked_transaction()?;
         let mut inserted = 0;
         for event in events {
@@ -746,6 +768,10 @@ impl Store {
     /// The rows of [`Store::decoded_events`] that `condition` (SQL over `events`) selects, with
     /// their ids, in no particular order unless `by_capture` asks for `(captured_unix, id)`.
     /// Phone anchors are not included; see [`Store::anchor_rows`].
+    ///
+    /// `condition` is spliced into the SQL as-is: pass only fixed, trusted text, never input
+    /// from a request or a file. SQLite prepares a single statement, so a second statement
+    /// after `;` is rejected, but a fragment can still widen what is read.
     pub fn decoded_rows(&self, condition: &str, by_capture: bool) -> Result<Vec<DecodedRow>> {
         let order = if by_capture { " ORDER BY captured_unix, id" } else { "" };
         let mut stmt = self.conn.prepare(&format!(
@@ -791,6 +817,9 @@ impl Store {
 
     /// One row of integers from a read query (empty when it returns no row), for readers that
     /// keep state derived from the store. Non-integer columns read as 0.
+    ///
+    /// `sql` runs as given: pass only fixed, trusted text. Only one statement is prepared, so
+    /// a second statement after `;` is rejected.
     pub fn read_ints(&self, sql: &str) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(sql)?;
         let columns = stmt.column_count();
@@ -802,11 +831,17 @@ impl Store {
         Ok(row.unwrap_or_default())
     }
 
-    /// Starts a read transaction: every later read of this connection sees the store as it is
-    /// now, while another connection keeps writing.
-    pub fn begin_read(&self) -> Result<()> {
+    /// Start a read snapshot: until the returned guard is dropped, every read on this store
+    /// sees it as it is now, while another connection keeps writing. Dropping the guard ends
+    /// the transaction (it only ever read, so it is rolled back).
+    ///
+    /// Replaces upstream #58's `begin_read`, which ran `BEGIN` with no way to end it: a later
+    /// [`Store::commit_batch`] on the same store then failed with SQLite's "cannot start a
+    /// transaction within a transaction". While a snapshot is open, `commit_batch` refuses
+    /// with a clear error instead.
+    pub fn read_snapshot(&self) -> Result<ReadSnapshot<'_>> {
         self.conn.execute_batch("BEGIN")?;
-        Ok(())
+        Ok(ReadSnapshot { store: self })
     }
 
     /// Raw event bodies of the given tags as `(ring_timestamp_deciseconds, tag, body)`, in
@@ -1069,6 +1104,57 @@ mod tests {
         assert_eq!(some.iter().map(|r| r.1).collect::<Vec<_>>(), [120]);
         assert_eq!(store.read_ints("SELECT COUNT(*), MAX(id) FROM events").unwrap(), [3, 3]);
         assert!(store.read_ints("SELECT id FROM events WHERE id > 99").unwrap().is_empty());
+    }
+
+    fn snapshot_test_event(timestamp: u32) -> RingEvent {
+        RingEvent {
+            tag: 0x46,
+            name: "temp_event",
+            timestamp,
+            body: vec![0x10, 0x0d],
+            decoded: None,
+        }
+    }
+
+    #[test]
+    fn a_read_snapshot_isolates_reads_and_ends_when_dropped() {
+        let dir = std::env::temp_dir().join(format!("oura-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("snap.db");
+        let _ = std::fs::remove_file(&db);
+        let writer = Store::open(&db).unwrap();
+        let reader = Store::open(&db).unwrap();
+        writer.commit_batch("S1", &[snapshot_test_event(1)], 2).unwrap();
+        let count = |s: &Store| s.read_ints("SELECT COUNT(*) FROM events").unwrap()[0];
+        {
+            let _snapshot = reader.read_snapshot().unwrap();
+            assert_eq!(count(&reader), 1);
+            writer.commit_batch("S1", &[snapshot_test_event(2)], 3).unwrap();
+            assert_eq!(count(&reader), 1, "the snapshot does not see the later commit");
+        }
+        assert_eq!(count(&reader), 2, "dropping the guard ends the snapshot");
+        drop((writer, reader));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_batch_refuses_while_a_snapshot_is_open_then_works() {
+        let store = Store::open_in_memory().unwrap();
+        let snapshot = store.read_snapshot().unwrap();
+        let error = store.commit_batch("S1", &[snapshot_test_event(1)], 2).unwrap_err();
+        assert!(error.to_string().contains("read snapshot is open"), "{error}");
+        drop(snapshot);
+        assert_eq!(store.commit_batch("S1", &[snapshot_test_event(1)], 2).unwrap(), 1);
+        assert_eq!(store.cursor("S1").unwrap(), 2);
+    }
+
+    #[test]
+    fn raw_sql_readers_reject_a_second_statement() {
+        let store = Store::open_in_memory().unwrap();
+        store.commit_batch("S1", &[snapshot_test_event(1)], 2).unwrap();
+        assert!(store.read_ints("SELECT COUNT(*) FROM events; DELETE FROM events").is_err());
+        assert!(store.decoded_rows("1); DELETE FROM events; --", false).is_err());
+        assert_eq!(store.read_ints("SELECT COUNT(*) FROM events").unwrap(), [1], "nothing was deleted");
     }
 
     #[test]
