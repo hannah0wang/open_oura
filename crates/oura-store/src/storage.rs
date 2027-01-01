@@ -182,6 +182,20 @@ impl Drop for ReadSnapshot<'_> {
     }
 }
 
+/// Refuse raw SQL (or an SQL fragment) that contains `;`. rusqlite's `prepare` compiles
+/// only the first statement and silently ignores anything after a `;`, so text such as
+/// `1); DELETE FROM events; --` would not run the DELETE but would still be accepted,
+/// hiding a malformed or hostile input. The readers that take raw SQL only ever need one
+/// fixed statement, so a `;` anywhere in it is treated as an error.
+fn reject_statement_separator(sql: &str) -> Result<()> {
+    if sql.contains(';') {
+        return Err(crate::error::Error::Storage(
+            "raw SQL for this reader must be a single statement without ';'".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A row of [`Store::decoded_rows`]: `(id, ring_timestamp, tag, json, captured_unix)`.
 pub type DecodedRow = (i64, i64, u8, String, i64);
 
@@ -770,9 +784,10 @@ impl Store {
     /// Phone anchors are not included; see [`Store::anchor_rows`].
     ///
     /// `condition` is spliced into the SQL as-is: pass only fixed, trusted text, never input
-    /// from a request or a file. SQLite prepares a single statement, so a second statement
-    /// after `;` is rejected, but a fragment can still widen what is read.
+    /// from a request or a file. A condition containing `;` is refused (see
+    /// `reject_statement_separator`); a fragment can still widen what is read.
     pub fn decoded_rows(&self, condition: &str, by_capture: bool) -> Result<Vec<DecodedRow>> {
+        reject_statement_separator(condition)?;
         let order = if by_capture { " ORDER BY captured_unix, id" } else { "" };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT id, ring_timestamp, tag, decoded_json, captured_unix, \
@@ -818,9 +833,10 @@ impl Store {
     /// One row of integers from a read query (empty when it returns no row), for readers that
     /// keep state derived from the store. Non-integer columns read as 0.
     ///
-    /// `sql` runs as given: pass only fixed, trusted text. Only one statement is prepared, so
-    /// a second statement after `;` is rejected.
+    /// `sql` runs as given: pass only fixed, trusted text. SQL containing `;` is refused (see
+    /// `reject_statement_separator`).
     pub fn read_ints(&self, sql: &str) -> Result<Vec<i64>> {
+        reject_statement_separator(sql)?;
         let mut stmt = self.conn.prepare(sql)?;
         let columns = stmt.column_count();
         let row = stmt
