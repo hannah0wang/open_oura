@@ -648,7 +648,9 @@ const BAND_CENTER: [i32; 7] = [0, 3, 13, 28, 48, 90, 1000];
 /// Band formulas blended linearly in age between the centers of adjacent bands.
 /// `sex`: 0 male, 1 female. The product and sum use one fused rounding (`mul_add`).
 fn schofield(age: u32, kg: u32, sex: usize) -> f64 {
-    let (age, kg) = ((age & 0xff) as i32, (kg & 0xff) as f64);
+    // Clamped, not wrapped: the ring stores these as one byte each, but a 260 kg weight
+    // taken modulo 256 would read as 4 kg. No reference vector exceeds 120 y / 200 kg.
+    let (age, kg) = (age.min(255) as i32, kg.min(255) as f64);
     let x = age * 2;
     let (lo, hi) = if age < 2 {
         (1, 1)
@@ -677,9 +679,9 @@ fn schofield(age: u32, kg: u32, sex: usize) -> f64 {
 
 /// Basal metabolic rate in kcal/day (`schofield`).
 /// `gender_code`: 2 male, 1 female, anything else the mean of both; the result is rounded
-/// to the nearest integer. Age and weight are taken modulo 256.
-/// [`super::metabolic::bmr_schofield`] calls this function; [`super::metabolic::bmr_schofield_band`]
-/// is the old version without the blend between bands.
+/// to the nearest integer. Age and weight are clamped to 255.
+/// [`super::metabolic::bmr_kcal`] calls this function. [`super::metabolic::bmr_schofield`]
+/// (the value open_health uses) keeps the band formula without the blend, in this fork.
 pub fn bmr(age: u32, kg: u32, gender_code: u32) -> u32 {
     let (m, f) = (schofield(age, kg, 0), schofield(age, kg, 1));
     let v = match gender_code {
@@ -696,6 +698,16 @@ mod tests {
 
     fn expand(runs: &[(u8, u16)]) -> Vec<u8> {
         runs.iter().flat_map(|&(v, n)| std::iter::repeat(v).take(n as usize)).collect()
+    }
+
+    #[test]
+    fn bmr_clamps_age_and_weight_instead_of_wrapping() {
+        // Modulo 256 would read 260 kg as 4 kg and age 300 as 44.
+        for g in [1, 2, 3] {
+            assert_eq!(bmr(30, 260, g), bmr(30, 255, g));
+            assert_eq!(bmr(300, 70, g), bmr(255, 70, g));
+            assert!(bmr(30, 260, g) > bmr(30, 4, g));
+        }
     }
 
     /// The vector tests, run once per vector set (`CASES`, `BMR_CASES`, `STATELESS_CASES`).

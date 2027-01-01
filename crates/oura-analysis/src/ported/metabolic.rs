@@ -38,7 +38,8 @@ pub fn vo2max_ukk_6min(
 /// between bands that [`bmr_kcal`] applies. `sex`: 0=male, 1=female; anything else returns
 /// the male/female average.
 ///
-/// Kept for callers that need the pre-fix values. [`bmr_schofield`] is the exact version.
+/// This is the value [`bmr_schofield`] returns. [`bmr_kcal`] is upstream #54's blended
+/// port of ecore's `actinfo` path.
 pub fn bmr_schofield_band(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
     fn band(coeffs: &[(f64, f64, f64)], age: f64, kg: f64) -> f64 {
         let &(_, s, i) = coeffs
@@ -73,7 +74,12 @@ pub fn bmr_schofield_band(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
 
 /// Basal metabolic rate in whole kcal/day: the band formulas blended linearly in age between band
 /// centers, rounded to the nearest integer. `sex`: 0=male, 1=female, anything else the
-/// mean of both. Age and weight are whole years and kilograms taken modulo 256 (see `actinfo::bmr`).
+/// mean of both. Age and weight are whole years and kilograms, clamped to 255 (see
+/// `actinfo::bmr`).
+///
+/// Not yet validated against independent ground truth: it differs from
+/// [`bmr_schofield`] by about 110-160 kcal/day on average over adult inputs, and by
+/// about +120 kcal/day for older adults (see `tests/compare_bmr_pr54.rs`).
 pub fn bmr_kcal(age_years: u32, weight_kg: u32, sex: u8) -> u32 {
     let gender_code = match sex {
         0 => 2,
@@ -83,16 +89,15 @@ pub fn bmr_kcal(age_years: u32, weight_kg: u32, sex: u8) -> u32 {
     super::actinfo::bmr(age_years, weight_kg, gender_code)
 }
 
-/// Basal metabolic rate (kcal/day) with the signature open_health calls, now exact: age is
-/// truncated and weight rounded to whole units, then [`bmr_kcal`] applies. The result is a
-/// whole number of kcal and differs from [`bmr_schofield_band`] by up to a few percent near
-/// band edges. `sex`: 0=male, 1=female, anything else the mean of both.
+/// Basal metabolic rate (kcal/day) with the signature open_health calls: the Schofield
+/// band formula, [`bmr_schofield_band`]. `sex`: 0=male, 1=female, anything else the mean
+/// of both.
+///
+/// Upstream #54 rerouted this through the blended [`bmr_kcal`]. This fork keeps the band
+/// formula here so open_health's `total_kcal` does not shift until the blended version is
+/// checked against real values; callers that want the blend call [`bmr_kcal`] directly.
 pub fn bmr_schofield(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
-    bmr_kcal(
-        age_years.max(0.0) as u32,
-        weight_kg.max(0.0).round() as u32,
-        sex,
-    ) as f64
+    bmr_schofield_band(age_years, sex, weight_kg)
 }
 
 /// Walking distance from step count: `0.762 m` per step.
@@ -142,9 +147,10 @@ mod tests {
                     bmr_kcal(age, kg, sex),
                     super::super::actinfo::bmr(age, kg, jg)
                 );
+                // This fork keeps bmr_schofield on the band formula (see its docs).
                 assert_eq!(
                     bmr_schofield(age as f64, sex, kg as f64),
-                    bmr_kcal(age, kg, sex) as f64
+                    bmr_schofield_band(age as f64, sex, kg as f64)
                 );
             }
         }

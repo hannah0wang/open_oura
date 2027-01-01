@@ -1,17 +1,18 @@
-//! Compare `metabolic::bmr_schofield` before and after upstream PR #54.
+//! BMR before and after upstream PR #54.
 //!
-//! #54 keeps the name and signature but routes `bmr_schofield` through its new
-//! `actinfo::bmr` port (whole years, whole kg, whole kcal) and keeps the previous
-//! continuous formula as `bmr_schofield_band`. open_health's summary calls
-//! `bmr_schofield` for `total_kcal`, so this measures how far the numbers move.
+//! #54 rerouted `metabolic::bmr_schofield` through its blended `actinfo::bmr` port.
+//! open_health's summary calls `bmr_schofield` for `total_kcal`, and the blended values
+//! differ materially (see the report), so this fork keeps `bmr_schofield` on the
+//! previous band formula and exposes the blend as `bmr_kcal`.
 //!
-//! The report is written straight to stderr so it appears in the CI log even when
-//! the test passes. The only assertion is that `bmr_schofield_band` is the previous
-//! formula unchanged; the size of the differences is reported, not judged.
+//! Asserts that `bmr_schofield` and `bmr_schofield_band` both equal the previous formula
+//! on every input, so a later upstream merge cannot silently reroute it again. Reports
+//! how far the blended `bmr_kcal` is from it, written straight to stderr so it appears
+//! in the CI log even when the test passes.
 
 use std::io::Write;
 
-use oura_analysis::ported::metabolic::{bmr_schofield, bmr_schofield_band};
+use oura_analysis::ported::metabolic::{bmr_kcal, bmr_schofield, bmr_schofield_band};
 
 /// `bmr_schofield` as it is on `integration` before #54 (copied verbatim).
 fn previous_bmr_schofield(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
@@ -46,7 +47,13 @@ fn previous_bmr_schofield(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
     }
 }
 
-/// What the new function would return if it were the previous formula with only
+/// #54's blended BMR, fed the way #54's `bmr_schofield` fed it: whole years (truncated),
+/// whole kg (rounded).
+fn blended(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
+    f64::from(bmr_kcal(age_years.max(0.0) as u32, weight_kg.max(0.0).round() as u32, sex))
+}
+
+/// What the blended function would return if it were the previous formula with only
 /// #54's rounding applied: whole years (truncated), whole kg, whole kcal (half up).
 fn previous_with_new_rounding(age_years: f64, sex: u8, weight_kg: f64) -> f64 {
     let age = age_years.max(0.0).trunc();
@@ -96,7 +103,7 @@ const BANDS: [(&str, f64, f64); 6] = [
 ];
 
 #[test]
-fn compare_bmr_schofield_before_and_after_pr_54() {
+fn bmr_schofield_keeps_the_band_formula_and_blend_is_reported() {
     let mut ages: Vec<f64> = (1..=100).map(f64::from).collect();
     ages.extend([2.5, 17.5, 29.9, 45.7, 59.99, 64.3]);
     let weights: Vec<f64> = (6..=300).map(|w| f64::from(w) * 0.5).collect(); // 3.0 ..= 150.0 kg
@@ -107,6 +114,7 @@ fn compare_bmr_schofield_before_and_after_pr_54() {
         report.push('\n');
     };
     line("==== bmr_schofield before vs after PR #54 (kcal/day) ====".into());
+    line("(\"new\" = #54's blended bmr_kcal; bmr_schofield itself is asserted unchanged)".into());
     line(format!(
         "grid: {} ages x {} weights (3.0-150.0 kg by 0.5) x sex 0/1/2",
         ages.len(),
@@ -114,6 +122,7 @@ fn compare_bmr_schofield_before_and_after_pr_54() {
     ));
 
     let mut band_identical = true;
+    let mut schofield_unchanged = true;
     for sex in 0..=2u8 {
         let label = ["male (0)", "female (1)", "other/unknown (2, averaged)"][sex as usize];
         let mut all = Stats::default();
@@ -121,7 +130,10 @@ fn compare_bmr_schofield_before_and_after_pr_54() {
         for &age in &ages {
             for &kg in &weights {
                 let previous = previous_bmr_schofield(age, sex, kg);
-                let new = bmr_schofield(age, sex, kg);
+                let new = blended(age, sex, kg);
+                if bmr_schofield(age, sex, kg) != previous {
+                    schofield_unchanged = false;
+                }
                 let unexplained = new - previous_with_new_rounding(age, sex, kg);
                 if bmr_schofield_band(age, sex, kg) != previous {
                     band_identical = false;
@@ -180,12 +192,15 @@ fn compare_bmr_schofield_before_and_after_pr_54() {
         line(format!(
             "   {age:>5} {kg:>6} {sex}: {:>8.2} -> {:>5.0} ({:+.2})",
             previous_bmr_schofield(age, sex, kg),
-            bmr_schofield(age, sex, kg),
-            bmr_schofield(age, sex, kg) - previous_bmr_schofield(age, sex, kg)
+            blended(age, sex, kg),
+            blended(age, sex, kg) - previous_bmr_schofield(age, sex, kg)
         ));
     }
     line(format!(
         "\nbmr_schofield_band identical to the previous formula on every input: {band_identical}"
+    ));
+    line(format!(
+        "bmr_schofield identical to the previous formula on every input: {schofield_unchanged}"
     ));
     line("==== end of report ====".into());
 
@@ -195,5 +210,9 @@ fn compare_bmr_schofield_before_and_after_pr_54() {
     assert!(
         band_identical,
         "bmr_schofield_band should be the previous formula unchanged"
+    );
+    assert!(
+        schofield_unchanged,
+        "bmr_schofield must stay on the previous band formula (open_health's total_kcal)"
     );
 }
