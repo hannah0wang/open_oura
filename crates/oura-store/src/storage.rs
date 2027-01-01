@@ -292,7 +292,7 @@ impl Store {
     /// Commit a complete protocol batch and its cursor together, before ACK/progress.
     pub fn commit_batch(&self, serial: &str, events: &[RingEvent], cursor: u32) -> Result<u32> {
         if !self.conn.is_autocommit() {
-            return Err(Error::Storage(
+            return Err(crate::error::Error::Storage(
                 "cannot commit a sync batch while a read snapshot is open on this store; \
                  drop the ReadSnapshot first"
                     .into(),
