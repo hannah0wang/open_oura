@@ -1,0 +1,80 @@
+# Build and test the workspace in a throwaway GitHub-hosted VM, with the network
+# off and root access removed while any repository code (build scripts, tests)
+# runs. Used for branches that carry code from outside contributors, which is
+# never built on a maintainer's machine.
+#
+# Isolation layers:
+# - The VM: a fresh hosted runner per job, destroyed afterwards. Nothing runs on
+#   a maintainer's machine.
+# - No credentials: the job token has no permissions, no secrets are used, and the
+#   code is fetched from the public repository with plain git (no third-party
+#   actions, nothing stored in .git/config).
+# - Trusted triggers only: pushes to this repository and manual runs. Never
+#   pull_request or pull_request_target, so strangers cannot trigger it.
+# - No cache, so one run cannot poison another.
+# - Network off while compiling and testing: dependencies are fetched first, then
+#   cargo runs --offline inside a new network namespace. Before it starts, Docker
+#   is stopped and sudo rights are removed, and the job proves both (and that the
+#   network is unreachable) before running cargo.
+
+name: isolated tests
+
+on:
+  push:
+    branches:
+      - integration
+      - "pr-*"
+      - "fix/**"
+      - "feat/**"
+      - "ci/**"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: isolated-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out with plain git (no credentials, no actions)
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}" "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Install the toolchain and system libraries (network on, no repo code runs)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update -q
+          sudo apt-get install -y -q libdbus-1-dev pkg-config
+          rustc --version && cargo --version
+
+      - name: Fetch dependencies (downloads only, nothing is compiled)
+        run: cargo fetch --locked
+
+      - name: Build and test with no network and no root access
+        run: |
+          # Stop Docker: membership of the docker group is root access.
+          sudo systemctl stop docker.socket docker.service containerd.service || true
+          sudo RUNNER_PATH="$PATH" RUNNER_HOME="$HOME" unshare --net -- /bin/bash -euo pipefail -c '
+            # Remove every sudo grant, then drop to the runner user for good.
+            rm -f /etc/sudoers.d/*
+            exec runuser -u runner -- env PATH="$RUNNER_PATH" HOME="$RUNNER_HOME" \
+              CARGO_NET_OFFLINE=true /bin/bash -euo pipefail -c "
+                echo \"== proofs before running repository code\"
+                if sudo -n true 2>/dev/null; then echo \"FAIL: sudo still works\"; exit 1; fi
+                echo \"sudo: refused\"
+                if [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1; then echo \"FAIL: docker reachable\"; exit 1; fi
+                echo \"docker: unreachable\"
+                if curl -sS -m 5 -o /dev/null https://github.com 2>/dev/null; then echo \"FAIL: network reachable\"; exit 1; fi
+                echo \"network: unreachable\"
+                echo \"== cargo test (offline)\"
+                cargo test --offline --locked --workspace --all-features
+              "
+          '
